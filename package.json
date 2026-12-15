@@ -1,0 +1,18 @@
+{
+  "name": "denivapx-workspace",
+  "private": true,
+  "workspaces": [
+    "denivapx-app",
+    "denivapx-js"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=denivapx-app",
+    "build": "npm run build --workspace=denivapx-app",
+    "start": "npm run start --workspace=denivapx-app",
+    "lint": "npm run typecheck --workspace=denivapx-app",
+    "typecheck": "npm run typecheck --workspace=denivapx-app"
+  },
+  "dependencies": {
+    "sharp": "^0.35.6"
+  }
+}

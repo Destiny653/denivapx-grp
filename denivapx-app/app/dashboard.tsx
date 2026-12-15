@@ -1,11 +1,12 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Bell,
   Building2,
   Check,
   CheckCircle2,
@@ -14,7 +15,9 @@ import {
   Copy,
   Database,
   FileImage,
+  Globe,
   HardDrive,
+  History,
   KeyRound,
   LockKeyhole,
   LogOut,
@@ -22,6 +25,7 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  Sliders,
   Trash2,
   Upload,
   UserRound,
@@ -31,7 +35,11 @@ import {
 import { API_BASE_URL } from '../lib/api'
 
 type View = 'overview' | 'images' | 'api-access' | 'settings' | 'organizations' | 'org-detail'
+type SettingsTab = 'optimization' | 'delivery' | 'storage' | 'webhooks' | 'governance'
 type DashboardUser = { id: string; email: string; name: string; role: 'admin' | 'organization' }
+type DvxStorageDriver = 'DVX_OBJECT_STORE' | 'DVX_LOCAL_FS'
+type WebhookEventType = 'image.uploaded' | 'image.deleted' | 'storage.threshold_reached' | 'workspace.updated'
+
 type Organization = {
   id: string
   name: string
@@ -45,7 +53,18 @@ type Organization = {
   image_count: number
   storage_used_bytes: number
   storage_limit_bytes: number
+  storage_driver?: DvxStorageDriver
 }
+
+type ImageVariant = {
+  name: 'thumb' | 'medium' | 'large'
+  width: number
+  height: number
+  size_bytes: number
+  content_type: string
+  url: string
+}
+
 type ImageRecord = {
   id: string
   filename: string
@@ -53,9 +72,16 @@ type ImageRecord = {
   description: string | null
   content_type: string
   size_bytes: number
+  original_size_bytes?: number
+  savings_pct?: number
+  width?: number
+  height?: number
+  exif_stripped?: boolean
   url: string
+  variants?: ImageVariant[]
   created_at: string
 }
+
 type ApiKey = {
   id: string
   name: string
@@ -64,13 +90,97 @@ type ApiKey = {
   last_used_at: string | null
   revoked: boolean
 }
+
 type WorkspaceSettings = {
   filename_strategy: 'title' | 'id'
   max_upload_bytes: number
   storage_limit_bytes: number
+  monthly_write_ops_limit: number
+  monthly_read_ops_limit: number
+  monthly_spend_cap_usd: number
   provider: string
+  storage_driver: DvxStorageDriver
   allowed_extensions: string[]
+  auto_convert_format: 'original' | 'webp' | 'avif' | 'jpeg' | 'png'
+  compression_quality: number
+  lossless: boolean
+  max_width: number
+  max_height: number
+  strip_exif: boolean
+  generate_variants: boolean
+  custom_domain: string | null
+  allowed_origins: string[]
+  enforce_origin_allowlist: boolean
+  require_signed_urls: boolean
+  url_ttl_seconds: number
+  cache_control_ttl_seconds: number
+  object_store_endpoint: string | null
+  object_store_bucket: string | null
+  object_store_region: string | null
+  has_object_store_credentials: boolean
+  retention_days: number | null
+  capacity_policy: 'block' | 'prune_oldest'
+  alert_threshold_pct: number
+  webhook_url: string | null
+  has_webhook_secret: boolean
+  webhook_events: WebhookEventType[]
 }
+
+type RateCard = {
+  storage_gb_month_usd: number
+  write_ops_per_1m_usd: number
+  read_ops_per_1m_usd: number
+  egress_usd: number
+  delete_ops_usd: number
+}
+
+type MeteringSummary = {
+  billing_month: string
+  storage_gb_months: number
+  projected_storage_gb_months: number
+  allocated_storage_gb: number
+  storage_used_bytes: number
+  storage_utilization_pct: number
+  write_ops_total: number
+  write_ops_limit: number
+  write_ops_breakdown: Record<string, number>
+  read_ops_total: number
+  read_ops_limit: number
+  read_ops_breakdown: Record<string, number>
+  edge_cache_hits: number
+  egress_bytes_unmetered: number
+  rate_card: RateCard
+  estimated_cost: {
+    storage_overage_usd: number
+    write_ops_overage_usd: number
+    read_ops_overage_usd: number
+    egress_usd: number
+    delete_ops_usd: number
+    total_usd: number
+    spend_cap_usd: number
+  }
+}
+
+type AuditLogRecord = {
+  id: string
+  organization_id: string
+  actor_id: string
+  actor_email: string
+  actor_role: string
+  action: string
+  summary: string
+  created_at: string
+}
+
+type WebhookDeliveryRecord = {
+  id: string
+  event: WebhookEventType
+  target_url: string
+  status: 'delivered' | 'failed' | 'blocked'
+  status_code: number | null
+  created_at: string
+}
+
 type RequestRecord = {
   method: string
   route: string
@@ -78,6 +188,7 @@ type RequestRecord = {
   duration_ms: number
   created_at: string
 }
+
 type DashboardPayload = {
   user: DashboardUser
   organization: Organization | null
@@ -86,6 +197,10 @@ type DashboardPayload = {
   api_keys: ApiKey[]
   settings: WorkspaceSettings | null
   storage_provider: string
+  rate_card?: RateCard
+  metering?: MeteringSummary | null
+  audit_logs?: AuditLogRecord[]
+  webhook_deliveries?: WebhookDeliveryRecord[]
   metrics: {
     image_count: number
     storage_bytes: number
@@ -95,6 +210,7 @@ type DashboardPayload = {
   recent_requests: RequestRecord[]
   one_time_key: string | null
 }
+
 type DashboardProps = { user: DashboardUser }
 
 const navItems: { id: View; label: string; icon: typeof Activity }[] = [
@@ -157,19 +273,21 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!response.ok) {
     let message = `Request failed (${response.status})`
     try {
-      const body = await response.json() as { detail?: string; message?: string }
-      message = body.detail || body.message || message
+      const body = (await response.json()) as { code?: string; detail?: string; message?: string }
+      const prefix = body.code ? `[${body.code}] ` : ''
+      message = `${prefix}${body.detail || body.message || message}`
     } catch {
       message = response.statusText || message
     }
     throw new Error(message)
   }
   if (response.status === 204) return undefined as T
-  return await response.json() as T
+  return (await response.json()) as T
 }
 
 function App({ user }: DashboardProps) {
   const [activeView, setActiveView] = useState<View>('overview')
+  const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsTab>('optimization')
   const [activeOrgId, setActiveOrgId] = useState('')
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null)
   const [loading, setLoading] = useState(true)
@@ -185,28 +303,112 @@ function App({ user }: DashboardProps) {
   const [oneTimeKey, setOneTimeKey] = useState('')
   const [showToken, setShowToken] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [confirmDeleteImageId, setConfirmDeleteImageId] = useState<string | null>(null)
+  const [confirmRevokeKeyId, setConfirmRevokeKeyId] = useState<string | null>(null)
+
+  // Settings state
   const [filenameStrategy, setFilenameStrategy] = useState<'title' | 'id'>('title')
   const [maxUploadBytes, setMaxUploadBytes] = useState(10 * 1024 * 1024)
   const [storageLimitBytes, setStorageLimitBytes] = useState(5 * 1024 ** 3)
+  const [monthlyWriteOpsLimit, setMonthlyWriteOpsLimit] = useState(1_000_000)
+  const [monthlyReadOpsLimit, setMonthlyReadOpsLimit] = useState(10_000_000)
+  const [monthlySpendCapUsd, setMonthlySpendCapUsd] = useState(25)
   const [allowedExtensions, setAllowedExtensions] = useState<string[]>([])
+  // Optimization settings
+  const [autoConvertFormat, setAutoConvertFormat] = useState<'original' | 'webp' | 'avif' | 'jpeg' | 'png'>('webp')
+  const [compressionQuality, setCompressionQuality] = useState(82)
+  const [lossless, setLossless] = useState(false)
+  const [maxWidth, setMaxWidth] = useState(4000)
+  const [maxHeight, setMaxHeight] = useState(4000)
+  const [stripExif, setStripExif] = useState(true)
+  const [generateVariants, setGenerateVariants] = useState(true)
+  // Delivery & security settings
+  const [customDomain, setCustomDomain] = useState('')
+  const [allowedOriginsText, setAllowedOriginsText] = useState('')
+  const [enforceOriginAllowlist, setEnforceOriginAllowlist] = useState(false)
+  const [requireSignedUrls, setRequireSignedUrls] = useState(false)
+  const [urlTtlSeconds, setUrlTtlSeconds] = useState(3600)
+  const [cacheControlTtlSeconds, setCacheControlTtlSeconds] = useState(86400)
+  // Storage & lifecycle settings
+  const [storageDriver, setStorageDriver] = useState<DvxStorageDriver>('DVX_OBJECT_STORE')
+  const [objectStoreEndpoint, setObjectStoreEndpoint] = useState('')
+  const [objectStoreBucket, setObjectStoreBucket] = useState('')
+  const [objectStoreRegion, setObjectStoreRegion] = useState('')
+  const [objectStoreAccessKey, setObjectStoreAccessKey] = useState('')
+  const [objectStoreSecretKey, setObjectStoreSecretKey] = useState('')
+  const [retentionDays, setRetentionDays] = useState<string>('')
+  const [capacityPolicy, setCapacityPolicy] = useState<'block' | 'prune_oldest'>('block')
+  const [alertThresholdPct, setAlertThresholdPct] = useState(80)
+  // Webhooks
+  const [webhookUrl, setWebhookUrl] = useState('')
+  const [webhookSecret, setWebhookSecret] = useState('')
+  const [webhookEvents, setWebhookEvents] = useState<WebhookEventType[]>([
+    'image.uploaded',
+    'image.deleted',
+    'storage.threshold_reached',
+  ])
+  // Governance
+  const [profileName, setProfileName] = useState('')
+  const [profileColor, setProfileColor] = useState('#d8dedb')
+  const [purgeConfirmInput, setPurgeConfirmInput] = useState('')
+  const [deleteOrgConfirmInput, setDeleteOrgConfirmInput] = useState('')
 
-  const loadDashboard = useCallback(async (organizationId?: string) => {
-    const query = organizationId ? `?organization_id=${encodeURIComponent(organizationId)}` : ''
-    const result = await apiRequest<DashboardPayload>(`/dashboard${query}`)
-    setDashboard(result)
+  const syncSettingsFromPayload = useCallback((result: DashboardPayload) => {
     if (result.organization) {
       setActiveOrgId(result.organization.id)
-      if (result.settings) {
-        setFilenameStrategy(result.settings.filename_strategy)
-        setMaxUploadBytes(result.settings.max_upload_bytes)
-        setStorageLimitBytes(result.settings.storage_limit_bytes)
-        setAllowedExtensions(result.settings.allowed_extensions)
-      }
-    } else if (organizationId) {
-      setActiveOrgId(organizationId)
+      setProfileName(result.organization.name)
+      setProfileColor(result.organization.color || '#d8dedb')
     }
-    if (result.one_time_key) setOneTimeKey(result.one_time_key)
+    if (result.settings) {
+      const s = result.settings
+      setFilenameStrategy(s.filename_strategy)
+      setMaxUploadBytes(s.max_upload_bytes)
+      setStorageLimitBytes(s.storage_limit_bytes)
+      setMonthlyWriteOpsLimit(s.monthly_write_ops_limit)
+      setMonthlyReadOpsLimit(s.monthly_read_ops_limit)
+      setMonthlySpendCapUsd(s.monthly_spend_cap_usd)
+      setAllowedExtensions(s.allowed_extensions)
+      setAutoConvertFormat(s.auto_convert_format)
+      setCompressionQuality(s.compression_quality)
+      setLossless(s.lossless)
+      setMaxWidth(s.max_width)
+      setMaxHeight(s.max_height)
+      setStripExif(s.strip_exif)
+      setGenerateVariants(s.generate_variants)
+      setCustomDomain(s.custom_domain ?? '')
+      setAllowedOriginsText((s.allowed_origins ?? []).join('\n'))
+      setEnforceOriginAllowlist(s.enforce_origin_allowlist)
+      setRequireSignedUrls(s.require_signed_urls)
+      setUrlTtlSeconds(s.url_ttl_seconds)
+      setCacheControlTtlSeconds(s.cache_control_ttl_seconds)
+      setStorageDriver(s.storage_driver)
+      setObjectStoreEndpoint(s.object_store_endpoint ?? '')
+      setObjectStoreBucket(s.object_store_bucket ?? '')
+      setObjectStoreRegion(s.object_store_region ?? '')
+      setObjectStoreAccessKey('')
+      setObjectStoreSecretKey('')
+      setRetentionDays(s.retention_days ? String(s.retention_days) : '')
+      setCapacityPolicy(s.capacity_policy)
+      setAlertThresholdPct(s.alert_threshold_pct)
+      setWebhookUrl(s.webhook_url ?? '')
+      setWebhookSecret('')
+      setWebhookEvents(s.webhook_events ?? [])
+    }
   }, [])
+
+  const loadDashboard = useCallback(
+    async (organizationId?: string) => {
+      const query = organizationId ? `?organization_id=${encodeURIComponent(organizationId)}` : ''
+      const result = await apiRequest<DashboardPayload>(`/dashboard${query}`)
+      setDashboard(result)
+      syncSettingsFromPayload(result)
+      if (!result.organization && organizationId) {
+        setActiveOrgId(organizationId)
+      }
+      if (result.one_time_key) setOneTimeKey(result.one_time_key)
+    },
+    [syncSettingsFromPayload],
+  )
 
   useEffect(() => {
     let active = true
@@ -214,28 +416,24 @@ function App({ user }: DashboardProps) {
     setActiveView(initialRoute.view)
     void apiRequest<DashboardPayload>(
       `/dashboard${initialRoute.orgId ? `?organization_id=${encodeURIComponent(initialRoute.orgId)}` : ''}`,
-    ).then((result) => {
-      if (!active) return
-      setDashboard(result)
-      if (result.organization) {
-        setActiveOrgId(result.organization.id)
-        if (result.settings) {
-          setFilenameStrategy(result.settings.filename_strategy)
-          setMaxUploadBytes(result.settings.max_upload_bytes)
-          setStorageLimitBytes(result.settings.storage_limit_bytes)
-          setAllowedExtensions(result.settings.allowed_extensions)
-        }
-      }
-      if (result.one_time_key) setOneTimeKey(result.one_time_key)
-      setLoading(false)
-    }).catch((loadError: unknown) => {
-      if (active) {
-        setError(loadError instanceof Error ? loadError.message : 'Unable to load workspace data.')
+    )
+      .then((result) => {
+        if (!active) return
+        setDashboard(result)
+        syncSettingsFromPayload(result)
+        if (result.one_time_key) setOneTimeKey(result.one_time_key)
         setLoading(false)
-      }
-    })
-    return () => { active = false }
-  }, [])
+      })
+      .catch((loadError: unknown) => {
+        if (active) {
+          setError(loadError instanceof Error ? loadError.message : 'Unable to load workspace data.')
+          setLoading(false)
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [syncSettingsFromPayload])
 
   useEffect(() => {
     const onPopState = () => {
@@ -260,15 +458,17 @@ function App({ user }: DashboardProps) {
 
   const organizationList = dashboard?.organizations ?? []
   const activeOrganization = activeOrgId
-    ? organizationList.find((organization) => organization.id === activeOrgId)
-      ?? (dashboard?.organization?.id === activeOrgId ? dashboard.organization : null)
+    ? organizationList.find((organization) => organization.id === activeOrgId) ??
+      (dashboard?.organization?.id === activeOrgId ? dashboard.organization : null)
     : dashboard?.organization ?? null
   const activeImages = dashboard?.images ?? []
   const activeKeys = dashboard?.api_keys ?? []
   const filteredImages = useMemo(() => {
     const term = searchTerm.trim().toLowerCase()
     if (!term) return activeImages
-    return activeImages.filter((image) => `${image.filename} ${image.title ?? ''} ${image.id}`.toLowerCase().includes(term))
+    return activeImages.filter((image) =>
+      `${image.filename} ${image.title ?? ''} ${image.id}`.toLowerCase().includes(term),
+    )
   }, [activeImages, searchTerm])
 
   const refresh = async (organizationId = activeOrgId) => {
@@ -291,6 +491,20 @@ function App({ user }: DashboardProps) {
     }
     const path = view === 'overview' ? '/' : view === 'org-detail' ? `/organizations/${organizationId}` : `/${view}`
     window.history.pushState({}, '', path)
+  }
+
+  const selectOrganization = (organizationId: string) => {
+    if (organizationId !== activeOrgId) setOneTimeKey('')
+    setActiveOrgId(organizationId)
+    void loadDashboard(organizationId).catch((loadError: unknown) => {
+      setToast(loadError instanceof Error ? loadError.message : 'Unable to load this organization.')
+    })
+    if (activeView === 'org-detail') {
+      window.history.pushState({}, '', `/organizations/${organizationId}`)
+    } else if (activeView === 'organizations') {
+      setActiveView('overview')
+      window.history.pushState({}, '', '/')
+    }
   }
 
   const logout = async () => {
@@ -325,7 +539,9 @@ function App({ user }: DashboardProps) {
   const handleFiles = (files?: FileList | File[]) => {
     if (!files) return
     const candidates = Array.from(files)
-    const invalid = candidates.find((file) => !allowedExtensions.includes(file.name.split('.').pop()?.toLowerCase() ?? ''))
+    const invalid = candidates.find(
+      (file) => !allowedExtensions.includes(file.name.split('.').pop()?.toLowerCase() ?? ''),
+    )
     if (invalid) {
       setToast(`Accepted formats: ${allowedExtensions.map((extension) => extension.toUpperCase()).join(', ')}.`)
       return
@@ -355,7 +571,9 @@ function App({ user }: DashboardProps) {
     try {
       await apiRequest<ImageRecord[]>('/dashboard/images', { method: 'POST', body: formData })
       setUploadOpen(false)
-      setToast(`${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} uploaded.`)
+      setToast(
+        `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} optimized and stored (${autoConvertFormat}).`,
+      )
       await loadDashboard(activeOrganization.id)
     } catch (uploadError) {
       setToast(uploadError instanceof Error ? uploadError.message : 'Upload failed.')
@@ -385,9 +603,17 @@ function App({ user }: DashboardProps) {
   }
 
   const revokeApiKey = async (key: ApiKey) => {
-    if (!activeOrganization || !window.confirm(`Revoke "${key.name}"? Applications using it will stop authenticating.`)) return
+    if (!activeOrganization) return
+    if (confirmRevokeKeyId !== key.id) {
+      setConfirmRevokeKeyId(key.id)
+      return
+    }
+    setConfirmRevokeKeyId(null)
     try {
-      await apiRequest(`/dashboard/api-keys/${encodeURIComponent(key.id)}?organization_id=${encodeURIComponent(activeOrganization.id)}`, { method: 'DELETE' })
+      await apiRequest(
+        `/dashboard/api-keys/${encodeURIComponent(key.id)}?organization_id=${encodeURIComponent(activeOrganization.id)}`,
+        { method: 'DELETE' },
+      )
       await loadDashboard(activeOrganization.id)
       setToast('API key revoked.')
     } catch (keyError) {
@@ -419,9 +645,17 @@ function App({ user }: DashboardProps) {
   }
 
   const deleteImage = async (image: ImageRecord) => {
-    if (!activeOrganization || !window.confirm(`Delete "${image.filename}"? This cannot be undone.`)) return
+    if (!activeOrganization) return
+    if (confirmDeleteImageId !== image.id) {
+      setConfirmDeleteImageId(image.id)
+      return
+    }
+    setConfirmDeleteImageId(null)
     try {
-      await apiRequest(`/dashboard/images/${encodeURIComponent(image.id)}?organization_id=${encodeURIComponent(activeOrganization.id)}`, { method: 'DELETE' })
+      await apiRequest(
+        `/dashboard/images/${encodeURIComponent(image.id)}?organization_id=${encodeURIComponent(activeOrganization.id)}`,
+        { method: 'DELETE' },
+      )
       await loadDashboard(activeOrganization.id)
       setToast('Image deleted.')
     } catch (deleteError) {
@@ -432,6 +666,11 @@ function App({ user }: DashboardProps) {
   const saveSettings = async () => {
     if (!activeOrganization) return
     setSaving(true)
+    const allowedOrigins = allowedOriginsText
+      .split(/[\n,]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+
     try {
       await apiRequest('/dashboard/settings', {
         method: 'PATCH',
@@ -441,10 +680,38 @@ function App({ user }: DashboardProps) {
           filename_strategy: filenameStrategy,
           max_upload_bytes: maxUploadBytes,
           storage_limit_bytes: storageLimitBytes,
+          monthly_write_ops_limit: monthlyWriteOpsLimit,
+          monthly_read_ops_limit: monthlyReadOpsLimit,
+          monthly_spend_cap_usd: monthlySpendCapUsd,
+          auto_convert_format: autoConvertFormat,
+          compression_quality: compressionQuality,
+          lossless,
+          max_width: maxWidth,
+          max_height: maxHeight,
+          strip_exif: stripExif,
+          generate_variants: generateVariants,
+          custom_domain: customDomain.trim() || null,
+          allowed_origins: allowedOrigins,
+          enforce_origin_allowlist: enforceOriginAllowlist,
+          require_signed_urls: requireSignedUrls,
+          url_ttl_seconds: urlTtlSeconds,
+          cache_control_ttl_seconds: cacheControlTtlSeconds,
+          storage_driver: storageDriver,
+          object_store_endpoint: objectStoreEndpoint.trim() || null,
+          object_store_bucket: objectStoreBucket.trim() || null,
+          object_store_region: objectStoreRegion.trim() || null,
+          ...(objectStoreAccessKey.trim() ? { object_store_access_key: objectStoreAccessKey.trim() } : {}),
+          ...(objectStoreSecretKey.trim() ? { object_store_secret_key: objectStoreSecretKey.trim() } : {}),
+          retention_days: retentionDays ? Number(retentionDays) : null,
+          capacity_policy: capacityPolicy,
+          alert_threshold_pct: alertThresholdPct,
+          webhook_url: webhookUrl.trim() || null,
+          ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+          webhook_events: webhookEvents,
         }),
       })
       await loadDashboard(activeOrganization.id)
-      setToast('Workspace settings saved.')
+      setToast('Workspace control plane settings saved.')
     } catch (saveError) {
       setToast(saveError instanceof Error ? saveError.message : 'Unable to save settings.')
     } finally {
@@ -452,8 +719,80 @@ function App({ user }: DashboardProps) {
     }
   }
 
+  const saveOrganizationProfile = async () => {
+    if (!activeOrganization) return
+    setSaving(true)
+    try {
+      await apiRequest(`/dashboard/organizations/${encodeURIComponent(activeOrganization.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: profileName, avatar_color: profileColor }),
+      })
+      await loadDashboard(activeOrganization.id)
+      setToast('Organization profile updated.')
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Unable to update organization profile.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const purgeWorkspaceImages = async () => {
+    if (!activeOrganization) return
+    setSaving(true)
+    try {
+      const res = await apiRequest<{ purged_count: number }>(
+        `/dashboard/organizations/${encodeURIComponent(activeOrganization.id)}/purge`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirm: purgeConfirmInput }),
+        },
+      )
+      setPurgeConfirmInput('')
+      await loadDashboard(activeOrganization.id)
+      setToast(`Purged ${res.purged_count} workspace image${res.purged_count === 1 ? '' : 's'}.`)
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Unable to purge workspace images.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const deleteWorkspaceOrganization = async () => {
+    if (!activeOrganization) return
+    setSaving(true)
+    try {
+      await apiRequest(`/dashboard/organizations/${encodeURIComponent(activeOrganization.id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm_name: deleteOrgConfirmInput }),
+      })
+      setDeleteOrgConfirmInput('')
+      setActiveOrgId('')
+      await loadDashboard()
+      navigate('organizations')
+      setToast('Workspace deleted.')
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Unable to delete workspace.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   if (loading) return <LoadingState message="Loading live workspace data" />
-  if (error || !dashboard) return <ErrorState message={error || 'Workspace data is unavailable.'} retry={() => { setLoading(true); setError(''); void refresh().finally(() => setLoading(false)) }} />
+  if (error || !dashboard) {
+    return (
+      <ErrorState
+        message={error || 'Workspace data is unavailable.'}
+        retry={() => {
+          setLoading(true)
+          setError('')
+          void refresh().finally(() => setLoading(false))
+        }}
+      />
+    )
+  }
 
   const metrics = dashboard.metrics
   const canManageWorkspace = Boolean(activeOrganization)
@@ -466,6 +805,10 @@ function App({ user }: DashboardProps) {
         role={user.role}
         email={user.email}
         organizationName={activeOrganization?.name ?? 'Select organization'}
+        activeOrganizationId={activeOrganization?.id ?? ''}
+        organizations={organizationList}
+        onSelectOrganization={selectOrganization}
+        onCreateOrganization={() => setOrganizationModalOpen(true)}
         provider={dashboard.storage_provider}
         storageUsed={metrics.storage_bytes}
         storageLimit={activeOrganization?.storage_limit_bytes ?? 0}
@@ -480,9 +823,19 @@ function App({ user }: DashboardProps) {
             <span>{activeView === 'org-detail' ? activeOrganization?.name : viewTitles[activeView]}</span>
           </div>
           <div className="topbar-actions">
-            <div className="status-indicator"><span className="status-dot" /> Connected to live API</div>
-            <button className="icon-button" aria-label="Refresh workspace data" onClick={() => void refresh()}><Activity size={16} /></button>
-            <button className="button button-dark" onClick={openUpload} disabled={!canManageWorkspace}><Upload size={16} /> Upload image</button>
+            <div className="status-indicator">
+              <span className="status-dot" /> Connected to live API
+            </div>
+            <button
+              className="icon-button"
+              aria-label="Refresh workspace data"
+              onClick={() => void refresh()}
+            >
+              <Activity size={16} />
+            </button>
+            <button className="button button-dark" onClick={openUpload} disabled={!canManageWorkspace}>
+              <Upload size={16} /> Upload image
+            </button>
           </div>
         </header>
 
@@ -491,6 +844,9 @@ function App({ user }: DashboardProps) {
             <OverviewPage
               organization={activeOrganization}
               metrics={metrics}
+              metering={dashboard.metering ?? null}
+              rateCard={dashboard.rate_card}
+              alertThresholdPct={dashboard.settings?.alert_threshold_pct ?? 80}
               images={activeImages}
               requests={dashboard.recent_requests}
               navigate={navigate}
@@ -507,6 +863,8 @@ function App({ user }: DashboardProps) {
               setSearchTerm={setSearchTerm}
               openUpload={openUpload}
               deleteImage={(image) => void deleteImage(image)}
+              confirmDeleteImageId={confirmDeleteImageId}
+              cancelDelete={() => setConfirmDeleteImageId(null)}
               copyText={copyText}
             />
           )}
@@ -518,7 +876,15 @@ function App({ user }: DashboardProps) {
               isAdmin={user.role === 'admin'}
             />
           )}
-          {oneTimeKey && activeView !== 'org-detail' && activeView !== 'api-access' && <OneTimeKey token={oneTimeKey} show={showToken} setShow={setShowToken} copyText={copyText} clear={() => setOneTimeKey('')} />}
+          {oneTimeKey && activeView !== 'org-detail' && activeView !== 'api-access' && (
+            <OneTimeKey
+              token={oneTimeKey}
+              show={showToken}
+              setShow={setShowToken}
+              copyText={copyText}
+              clear={() => setOneTimeKey('')}
+            />
+          )}
           {activeView === 'org-detail' && activeOrganization && (
             <OrganizationDetailPage
               organization={activeOrganization}
@@ -531,6 +897,8 @@ function App({ user }: DashboardProps) {
               copyText={copyText}
               clearOneTimeKey={() => setOneTimeKey('')}
               revokeApiKey={(key) => void revokeApiKey(key)}
+              confirmRevokeKeyId={confirmRevokeKeyId}
+              cancelRevoke={() => setConfirmRevokeKeyId(null)}
               createApiKey={() => void createApiKey()}
               back={() => navigate('organizations')}
             />
@@ -544,6 +912,8 @@ function App({ user }: DashboardProps) {
               setShowToken={setShowToken}
               createApiKey={() => void createApiKey()}
               revokeApiKey={(key) => void revokeApiKey(key)}
+              confirmRevokeKeyId={confirmRevokeKeyId}
+              cancelRevoke={() => setConfirmRevokeKeyId(null)}
               copyText={copyText}
               requests={dashboard.recent_requests}
               clearOneTimeKey={() => setOneTimeKey('')}
@@ -551,21 +921,103 @@ function App({ user }: DashboardProps) {
           )}
           {activeView === 'settings' && activeOrganization && (
             <SettingsPage
+              organization={activeOrganization}
+              activeTab={activeSettingsTab}
+              setActiveTab={setActiveSettingsTab}
               filenameStrategy={filenameStrategy}
               setFilenameStrategy={setFilenameStrategy}
               maxUploadBytes={maxUploadBytes}
               setMaxUploadBytes={setMaxUploadBytes}
               storageLimitBytes={storageLimitBytes}
               setStorageLimitBytes={setStorageLimitBytes}
+              monthlyWriteOpsLimit={monthlyWriteOpsLimit}
+              setMonthlyWriteOpsLimit={setMonthlyWriteOpsLimit}
+              monthlyReadOpsLimit={monthlyReadOpsLimit}
+              setMonthlyReadOpsLimit={setMonthlyReadOpsLimit}
+              monthlySpendCapUsd={monthlySpendCapUsd}
+              setMonthlySpendCapUsd={setMonthlySpendCapUsd}
               usedBytes={metrics.storage_bytes}
-              provider={dashboard.settings?.provider ?? dashboard.storage_provider}
-              saving={saving}
               allowedExtensions={allowedExtensions}
+              autoConvertFormat={autoConvertFormat}
+              setAutoConvertFormat={setAutoConvertFormat}
+              compressionQuality={compressionQuality}
+              setCompressionQuality={setCompressionQuality}
+              lossless={lossless}
+              setLossless={setLossless}
+              maxWidth={maxWidth}
+              setMaxWidth={setMaxWidth}
+              maxHeight={maxHeight}
+              setMaxHeight={setMaxHeight}
+              stripExif={stripExif}
+              setStripExif={setStripExif}
+              generateVariants={generateVariants}
+              setGenerateVariants={setGenerateVariants}
+              customDomain={customDomain}
+              setCustomDomain={setCustomDomain}
+              allowedOriginsText={allowedOriginsText}
+              setAllowedOriginsText={setAllowedOriginsText}
+              enforceOriginAllowlist={enforceOriginAllowlist}
+              setEnforceOriginAllowlist={setEnforceOriginAllowlist}
+              requireSignedUrls={requireSignedUrls}
+              setRequireSignedUrls={setRequireSignedUrls}
+              urlTtlSeconds={urlTtlSeconds}
+              setUrlTtlSeconds={setUrlTtlSeconds}
+              cacheControlTtlSeconds={cacheControlTtlSeconds}
+              setCacheControlTtlSeconds={setCacheControlTtlSeconds}
+              storageDriver={storageDriver}
+              setStorageDriver={setStorageDriver}
+              objectStoreEndpoint={objectStoreEndpoint}
+              setObjectStoreEndpoint={setObjectStoreEndpoint}
+              objectStoreBucket={objectStoreBucket}
+              setObjectStoreBucket={setObjectStoreBucket}
+              objectStoreRegion={objectStoreRegion}
+              setObjectStoreRegion={setObjectStoreRegion}
+              objectStoreAccessKey={objectStoreAccessKey}
+              setObjectStoreAccessKey={setObjectStoreAccessKey}
+              objectStoreSecretKey={objectStoreSecretKey}
+              setObjectStoreSecretKey={setObjectStoreSecretKey}
+              hasObjectStoreCredentials={dashboard.settings?.has_object_store_credentials ?? false}
+              retentionDays={retentionDays}
+              setRetentionDays={setRetentionDays}
+              capacityPolicy={capacityPolicy}
+              setCapacityPolicy={setCapacityPolicy}
+              alertThresholdPct={alertThresholdPct}
+              setAlertThresholdPct={setAlertThresholdPct}
+              webhookUrl={webhookUrl}
+              setWebhookUrl={setWebhookUrl}
+              webhookSecret={webhookSecret}
+              setWebhookSecret={setWebhookSecret}
+              hasWebhookSecret={dashboard.settings?.has_webhook_secret ?? false}
+              webhookEvents={webhookEvents}
+              setWebhookEvents={setWebhookEvents}
+              webhookDeliveries={dashboard.webhook_deliveries ?? []}
+              auditLogs={dashboard.audit_logs ?? []}
+              profileName={profileName}
+              setProfileName={setProfileName}
+              profileColor={profileColor}
+              setProfileColor={setProfileColor}
+              saveProfile={() => void saveOrganizationProfile()}
+              purgeConfirmInput={purgeConfirmInput}
+              setPurgeConfirmInput={setPurgeConfirmInput}
+              purgeImages={() => void purgeWorkspaceImages()}
+              deleteOrgConfirmInput={deleteOrgConfirmInput}
+              setDeleteOrgConfirmInput={setDeleteOrgConfirmInput}
+              deleteOrganization={() => void deleteWorkspaceOrganization()}
+              saving={saving}
               saveSettings={() => void saveSettings()}
             />
           )}
           {activeView !== 'organizations' && !activeOrganization && (
-            <section className="panel empty-org-state"><div className="empty-state-icon"><Building2 size={20} /></div><strong>No organization selected</strong><span>Create a workspace to manage its live data.</span><button className="button button-dark" onClick={() => setOrganizationModalOpen(true)}><Plus size={14} /> Create organization</button></section>
+            <section className="panel empty-org-state">
+              <div className="empty-state-icon">
+                <Building2 size={20} />
+              </div>
+              <strong>No organization selected</strong>
+              <span>Create a workspace to manage its live data.</span>
+              <button className="button button-dark" onClick={() => setOrganizationModalOpen(true)}>
+                <Plus size={14} /> Create organization
+              </button>
+            </section>
           )}
         </main>
       </div>
@@ -576,6 +1028,8 @@ function App({ user }: DashboardProps) {
           uploadTitle={uploadTitle}
           uploadDescription={uploadDescription}
           maxUploadBytes={maxUploadBytes}
+          autoConvertFormat={autoConvertFormat}
+          stripExif={stripExif}
           setUploadTitle={setUploadTitle}
           setUploadDescription={setUploadDescription}
           handleFiles={handleFiles}
@@ -594,83 +1048,310 @@ function App({ user }: DashboardProps) {
           saving={saving}
         />
       )}
-      {toast && <div className="toast"><CheckCircle2 size={17} /> {toast}</div>}
+      {toast && (
+        <div className="toast">
+          <CheckCircle2 size={17} /> {toast}
+        </div>
+      )}
     </div>
   )
 }
 
 function LoadingState({ message }: { message: string }) {
-  return <div className="auth-loading" role="status"><div className="auth-loading-mark"><span /><span /><span /></div><span>{message}</span></div>
+  return (
+    <div className="auth-loading" role="status">
+      <div className="auth-loading-mark">
+        <span />
+        <span />
+        <span />
+      </div>
+      <span>{message}</span>
+    </div>
+  )
 }
 
 function ErrorState({ message, retry }: { message: string; retry: () => void }) {
-  return <main className="auth-loading auth-gate-error" role="alert"><AlertTriangle size={18} /><span>{message}</span><button className="button button-light" onClick={retry}>Try again</button></main>
+  return (
+    <main className="auth-loading auth-gate-error" role="alert">
+      <AlertTriangle size={18} />
+      <span>{message}</span>
+      <button className="button button-light" onClick={retry}>
+        Try again
+      </button>
+    </main>
+  )
 }
 
 function EmptyState({ title, message }: { title: string; message: string }) {
-  return <section className="panel empty-org-state"><div className="empty-state-icon"><Building2 size={20} /></div><strong>{title}</strong><span>{message}</span></section>
+  return (
+    <section className="panel empty-org-state">
+      <div className="empty-state-icon">
+        <Building2 size={20} />
+      </div>
+      <strong>{title}</strong>
+      <span>{message}</span>
+    </section>
+  )
 }
 
 function Sidebar({
-  activeView, navigate, role, email, organizationName, provider, storageUsed, storageLimit, logout, openOrganizations,
+  activeView,
+  navigate,
+  role,
+  email,
+  organizationName,
+  activeOrganizationId,
+  organizations,
+  onSelectOrganization,
+  onCreateOrganization,
+  provider,
+  storageUsed,
+  storageLimit,
+  logout,
+  openOrganizations,
 }: {
   activeView: View
   navigate: (view: View) => void
   role: 'admin' | 'organization'
   email: string
   organizationName: string
+  activeOrganizationId: string
+  organizations: Organization[]
+  onSelectOrganization: (organizationId: string) => void
+  onCreateOrganization: () => void
   provider: string
   storageUsed: number
   storageLimit: number
   logout: () => void
   openOrganizations: () => void
 }) {
-  const usedPercent = storageLimit ? Math.min(100, storageUsed / storageLimit * 100) : 0
+  const [menuOpen, setMenuOpen] = useState(false)
+  const switcherRef = useRef<HTMLDivElement>(null)
+  const usedPercent = storageLimit ? Math.min(100, (storageUsed / storageLimit) * 100) : 0
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(event.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', handleOutsideClick)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [menuOpen])
+
   return (
     <aside className="sidebar">
-      <div className="brand-lockup"><img className="brand-logo" src="/denivapx-logo.png" alt="Denivapx" /></div>
-      <button className="workspace-switcher" onClick={openOrganizations} aria-label="Select an organization">
-        <div className="workspace-avatar">{role === 'admin' ? 'AD' : organizationName.slice(0, 2).toUpperCase()}</div>
-        <div className="workspace-copy"><span className="workspace-label">{role === 'admin' ? 'Platform admin' : 'Your organizations'}</span><strong>{organizationName}</strong></div>
-        <ChevronDown size={15} />
-      </button>
+      <div className="brand-lockup">
+        <img className="brand-logo" src="/denivapx-logo.png" alt="Denivapx" />
+      </div>
+      <div className="workspace-switcher-wrap" ref={switcherRef}>
+        <button
+          type="button"
+          className={`workspace-switcher ${menuOpen ? 'open' : ''}`}
+          onClick={() => setMenuOpen((prev) => !prev)}
+          aria-label="Select an organization"
+          aria-expanded={menuOpen}
+          aria-haspopup="listbox"
+        >
+          <div className="workspace-avatar">
+            {role === 'admin' && !activeOrganizationId ? 'AD' : organizationName.slice(0, 2).toUpperCase()}
+          </div>
+          <div className="workspace-copy">
+            <span className="workspace-label">{role === 'admin' ? 'Platform admin' : 'Your organizations'}</span>
+            <strong>{organizationName}</strong>
+          </div>
+          <ChevronDown size={15} className={menuOpen ? 'chevron-rotated' : ''} />
+        </button>
+        {menuOpen && (
+          <div className="workspace-dropdown" role="listbox" aria-label="Organizations">
+            <div className="workspace-dropdown-header">Workspaces ({organizations.length})</div>
+            <div className="workspace-dropdown-list">
+              {organizations.length ? (
+                organizations.map((org) => (
+                  <button
+                    key={org.id}
+                    type="button"
+                    role="option"
+                    aria-selected={org.id === activeOrganizationId}
+                    className={`workspace-option ${org.id === activeOrganizationId ? 'active' : ''}`}
+                    onClick={() => {
+                      onSelectOrganization(org.id)
+                      setMenuOpen(false)
+                    }}
+                  >
+                    <span className="workspace-option-avatar" style={{ background: org.color || '#d8dedb' }}>
+                      {org.initials}
+                    </span>
+                    <span className="workspace-option-copy">
+                      <strong>{org.name}</strong>
+                      <span>
+                        {org.image_count} images · {formatBytes(org.storage_used_bytes)}
+                      </span>
+                    </span>
+                    {org.id === activeOrganizationId && <Check size={13} />}
+                  </button>
+                ))
+              ) : (
+                <div className="workspace-option-copy" style={{ padding: '10px 11px' }}>
+                  <span>No organizations yet</span>
+                </div>
+              )}
+            </div>
+            <div className="workspace-dropdown-actions">
+              <button
+                type="button"
+                className="workspace-dropdown-action"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onCreateOrganization()
+                }}
+              >
+                <Plus size={13} /> Create organization
+              </button>
+              <button
+                type="button"
+                className="workspace-dropdown-action"
+                onClick={() => {
+                  setMenuOpen(false)
+                  openOrganizations()
+                }}
+              >
+                <Building2 size={13} /> All organizations
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
       <div className="sidebar-section-label">Workspace</div>
       <nav className="sidebar-nav" aria-label="Primary navigation">
         {navItems.map(({ id, label, icon: Icon }) => (
-          <button key={id} className={`nav-item ${activeView === id || (id === 'organizations' && activeView === 'org-detail') ? 'active' : ''}`} onClick={() => navigate(id)}>
-            <span className="nav-item-left"><Icon size={17} strokeWidth={1.8} /><span>{label}</span></span>
+          <button
+            key={id}
+            className={`nav-item ${
+              activeView === id || (id === 'organizations' && activeView === 'org-detail') ? 'active' : ''
+            }`}
+            onClick={() => navigate(id)}
+          >
+            <span className="nav-item-left">
+              <Icon size={17} strokeWidth={1.8} />
+              <span>{label}</span>
+            </span>
           </button>
         ))}
       </nav>
-      <div className="sidebar-section-label sidebar-section-bottom">Storage</div>
+      <div className="sidebar-section-label sidebar-section-bottom">Storage driver</div>
       <div className="sidebar-system-card">
-        <div className="system-card-top"><span className="mini-signal" /><span>{provider}</span><Check size={14} /></div>
-        <div className="system-card-value">{formatBytes(storageUsed)}{storageLimit ? ` / ${formatBytes(storageLimit)}` : ''}</div>
-        <div className="meter"><span style={{ width: `${usedPercent}%` }} /></div>
-        <div className="system-card-footer"><span>{storageLimit ? (usedPercent >= 80 ? 'Near limit' : 'Current usage') : 'No workspace selected'}</span><span>{storageLimit ? `${usedPercent.toFixed(0)}%` : ''}</span></div>
+        <div className="system-card-top">
+          <span className="mini-signal" />
+          <span>{provider}</span>
+          <Check size={14} />
+        </div>
+        <div className="system-card-value">
+          {formatBytes(storageUsed)}
+          {storageLimit ? ` / ${formatBytes(storageLimit)}` : ''}
+        </div>
+        <div className="meter">
+          <span style={{ width: `${usedPercent}%` }} />
+        </div>
+        <div className="system-card-footer">
+          <span>
+            {storageLimit ? (usedPercent >= 80 ? 'Near limit' : 'Current usage') : 'No workspace selected'}
+          </span>
+          <span>{storageLimit ? `${usedPercent.toFixed(0)}%` : ''}</span>
+        </div>
       </div>
       <button className="sidebar-footer" onClick={logout} title={`Sign out ${email}`}>
-        <div className="avatar"><UserRound size={14} /></div>
-        <div className="user-copy"><strong>{role === 'admin' ? 'Platform admin' : 'Organization owner'}</strong><span>{email}</span></div><LogOut size={16} />
+        <div className="avatar">
+          <UserRound size={14} />
+        </div>
+        <div className="user-copy">
+          <strong>{role === 'admin' ? 'Platform admin' : 'Organization owner'}</strong>
+          <span>{email}</span>
+        </div>
+        <LogOut size={16} />
       </button>
     </aside>
   )
 }
 
-function PageIntro({ eyebrow, title, description, actions }: { eyebrow: string; title: string; description: string; actions?: ReactNode }) {
-  return <div className="page-intro"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{description}</p></div>{actions && <div className="intro-actions">{actions}</div>}</div>
+function PageIntro({
+  eyebrow,
+  title,
+  description,
+  actions,
+}: {
+  eyebrow: string
+  title: string
+  description: string
+  actions?: ReactNode
+}) {
+  return (
+    <div className="page-intro">
+      <div>
+        <div className="eyebrow">{eyebrow}</div>
+        <h1>{title}</h1>
+        <p>{description}</p>
+      </div>
+      {actions && <div className="intro-actions">{actions}</div>}
+    </div>
+  )
 }
 
-function PanelHeading({ icon: Icon, eyebrow, title, action }: { icon: typeof Activity; eyebrow: string; title: string; action?: ReactNode }) {
-  return <div className="panel-heading"><div className="panel-title"><div className="panel-icon"><Icon size={15} /></div><div><div className="panel-eyebrow">{eyebrow}</div><h2>{title}</h2></div></div>{action}</div>
+function PanelHeading({
+  icon: Icon,
+  eyebrow,
+  title,
+  action,
+}: {
+  icon: typeof Activity
+  eyebrow: string
+  title: string
+  action?: ReactNode
+}) {
+  return (
+    <div className="panel-heading">
+      <div className="panel-title">
+        <div className="panel-icon">
+          <Icon size={15} />
+        </div>
+        <div>
+          <div className="panel-eyebrow">{eyebrow}</div>
+          <h2>{title}</h2>
+        </div>
+      </div>
+      {action}
+    </div>
+  )
 }
 
 function OverviewPage({
-  organization, organizations, metrics, images, requests, navigate, openUpload, onSelectOrganization, isAdmin,
+  organization,
+  organizations,
+  metrics,
+  metering,
+  rateCard,
+  alertThresholdPct,
+  images,
+  requests,
+  navigate,
+  openUpload,
+  onSelectOrganization,
+  isAdmin,
 }: {
   organization: Organization | null
   organizations: Organization[]
   metrics: DashboardPayload['metrics']
+  metering: MeteringSummary | null
+  rateCard?: RateCard
+  alertThresholdPct: number
   images: ImageRecord[]
   requests: RequestRecord[]
   navigate: (view: View) => void
@@ -678,107 +1359,569 @@ function OverviewPage({
   onSelectOrganization: (id: string) => void
   isAdmin: boolean
 }) {
-  return <>
-    <PageIntro
-      eyebrow="Live workspace overview"
-      title={organization ? organization.name : 'Denivapx control plane'}
-      description={organization ? `Live image and access data for ${organization.name}.` : 'Current account and storage data from the Denivapx API.'}
-      actions={<><button className="button button-dark" onClick={openUpload} disabled={!organization}><Upload size={16} /> Upload image</button><button className="button button-light" onClick={() => navigate('api-access')}><Code2 size={16} /> API access</button></>}
-    />
-    <div className="stats-grid">
-      <StatCard label="Storage used" value={formatBytes(metrics.storage_bytes)} detail={organization ? `of ${formatBytes(organization.storage_limit_bytes)} limit` : 'across workspaces'} icon={HardDrive} />
-      <StatCard label="Images" value={metrics.image_count.toLocaleString()} detail="stored image records" icon={FileImage} />
-      <StatCard label="Active API keys" value={metrics.active_api_keys.toLocaleString()} detail="currently valid" icon={KeyRound} />
-      <StatCard label="API requests" value={metrics.requests_30d.toLocaleString()} detail="last 30 days" icon={Activity} />
-    </div>
-    <div className="dashboard-grid">
-      {isAdmin && !organization ? (
-        <section className="panel panel-large">
-          <PanelHeading icon={Building2} eyebrow="Organizations" title="Live workspaces" action={<button className="text-button" onClick={() => navigate('organizations')}>Manage <ArrowUpRight size={14} /></button>} />
-          {organizations.length ? organizations.slice(0, 5).map((item) => <button className="organization-row" key={item.id} onClick={() => onSelectOrganization(item.id)}><span className="organization-cell"><span className="org-avatar">{item.initials}</span><span><strong>{item.name}</strong><small>{item.id}</small></span></span><span className="org-number">{item.image_count} images</span><span className="org-number">{formatBytes(item.storage_used_bytes)}</span><ArrowUpRight size={15} /></button>) : <div className="empty-state">No organizations have been created yet.</div>}
-        </section>
-      ) : (
-        <section className="panel panel-large">
-          <PanelHeading icon={FileImage} eyebrow="Library" title="Recent images" action={<button className="text-button" onClick={() => navigate('images')}>View library <ArrowUpRight size={14} /></button>} />
-          {images.length ? <div className="asset-table"><div className="asset-table-head"><span>Asset</span><span>Size</span><span>Uploaded</span><span>Format</span><span /></div>{images.slice(0, 5).map((image) => <AssetRow key={image.id} image={image} />)}</div> : <EmptyState title="No images yet" message="Upload an image to see it appear in this workspace." />}
+  const showThresholdAlert =
+    metering !== null && metering.storage_utilization_pct >= alertThresholdPct
+
+  return (
+    <>
+      <PageIntro
+        eyebrow="Live workspace overview"
+        title={organization ? organization.name : 'Denivapx control plane'}
+        description={
+          organization
+            ? `Multi-dimensional metering, optimization pipeline, and delivery telemetry for ${organization.name}.`
+            : 'Current account and storage data from the Denivapx API.'
+        }
+        actions={
+          <>
+            <button className="button button-dark" onClick={openUpload} disabled={!organization}>
+              <Upload size={16} /> Upload image
+            </button>
+            <button className="button button-light" onClick={() => navigate('settings')}>
+              <Settings2 size={16} /> Control plane
+            </button>
+          </>
+        }
+      />
+      {showThresholdAlert && metering && (
+        <div className="alert-banner" role="alert">
+          <div className="alert-banner-left">
+            <AlertTriangle size={16} />
+            <span>
+              Storage capacity is at {metering.storage_utilization_pct.toFixed(1)}% (threshold {alertThresholdPct}%).
+              Review retention or capacity policy.
+            </span>
+          </div>
+          <button className="button button-light" onClick={() => navigate('settings')}>
+            Adjust quota
+          </button>
+        </div>
+      )}
+      <div className="stats-grid">
+        <StatCard
+          label="Storage used"
+          value={formatBytes(metrics.storage_bytes)}
+          detail={
+            metering
+              ? `${metering.storage_gb_months.toFixed(4)} GB-mo retained`
+              : organization
+                ? `of ${formatBytes(organization.storage_limit_bytes)} limit`
+                : 'across workspaces'
+          }
+          icon={HardDrive}
+        />
+        <StatCard
+          label="Class A write ops"
+          value={(metering?.write_ops_total ?? 0).toLocaleString()}
+          detail={metering ? `of ${metering.write_ops_limit.toLocaleString()} included` : `${metrics.image_count} stored`}
+          icon={Upload}
+        />
+        <StatCard
+          label="Class B read ops"
+          value={(metering?.read_ops_total ?? 0).toLocaleString()}
+          detail={metering ? `${metering.edge_cache_hits} edge cache hits ($0)` : 'origin requests'}
+          icon={Activity}
+        />
+        <StatCard
+          label="Est. monthly overage"
+          value={metering ? `$${metering.estimated_cost.total_usd.toFixed(4)}` : `$0.0000`}
+          detail={
+            metering
+              ? `Cap $${metering.estimated_cost.spend_cap_usd.toFixed(2)} · $0 egress`
+              : 'Egress & deletes unmetered'
+          }
+          icon={Database}
+        />
+      </div>
+
+      {metering && (
+        <section className="panel metering-panel" style={{ marginBottom: 22 }}>
+          <PanelHeading
+            icon={Database}
+            eyebrow={`Billing cycle ${metering.billing_month}`}
+            title="Multi-dimensional metering & rate card"
+            action={
+              <span className="live-label">
+                <span className="status-dot" /> Time-weighted accounting
+              </span>
+            }
+          />
+          <div className="metering-grid">
+            <div className="metering-cell">
+              <span>storage_gb_months</span>
+              <strong>{metering.storage_gb_months.toFixed(5)} GB-mo</strong>
+              <small>
+                Projected {metering.projected_storage_gb_months.toFixed(4)} GB-mo · Allocated{' '}
+                {metering.allocated_storage_gb} GB
+              </small>
+            </div>
+            <div className="metering-cell">
+              <span>write_ops (Class A)</span>
+              <strong>{metering.write_ops_total.toLocaleString()}</strong>
+              <small>
+                upload {metering.write_ops_breakdown.upload ?? 0} · list {metering.write_ops_breakdown.list ?? 0} · copy{' '}
+                {metering.write_ops_breakdown.copy ?? 0}
+              </small>
+            </div>
+            <div className="metering-cell">
+              <span>read_ops (Class B)</span>
+              <strong>{metering.read_ops_total.toLocaleString()}</strong>
+              <small>
+                fetch {metering.read_ops_breakdown.fetch ?? 0} · head {metering.read_ops_breakdown.head ?? 0} · transform{' '}
+                {metering.read_ops_breakdown.transform_origin_read ?? 0}
+              </small>
+            </div>
+            <div className="metering-cell">
+              <span>Unmetered ($0.00)</span>
+              <strong>{metering.edge_cache_hits.toLocaleString()} cache hits</strong>
+              <small>Edge 304 hits, egress bandwidth, and delete ops are $0.00</small>
+            </div>
+          </div>
+          {rateCard && (
+            <div className="rate-card-strip">
+              <span>
+                Rate card: <b>${rateCard.storage_gb_month_usd.toFixed(3)}</b> / GB-month ·{' '}
+                <b>${rateCard.write_ops_per_1m_usd.toFixed(2)}</b> / 1M Class A writes ·{' '}
+                <b>${rateCard.read_ops_per_1m_usd.toFixed(2)}</b> / 1M Class B reads
+              </span>
+              <span>
+                Egress: <b>$0.00</b> · Delete ops: <b>$0.00</b>
+              </span>
+            </div>
+          )}
         </section>
       )}
-      <section className="panel endpoint-panel">
-        <PanelHeading icon={Code2} eyebrow="Developer access" title="Upload endpoint" />
-        <div className="endpoint-url">POST <span>/v1/images</span></div>
-        <p className="panel-copy">Upload files using a server-side organization API key.</p>
-        <div className="code-snippet"><div className="code-topline"><span>cURL</span></div><pre><code>{`curl -X POST ${API_BASE_URL}/v1/images \\\n  -H "Authorization: Bearer $DENIVAPX_TOKEN" \\\n  -F "file=@./image.jpg"`}</code></pre></div>
-        <button className="button button-light button-full" onClick={() => navigate('api-access')}><KeyRound size={15} /> Manage API keys</button>
-      </section>
-      <section className="panel activity-panel">
-        <PanelHeading icon={Activity} eyebrow="API telemetry" title="Recent requests" action={<span className="live-label"><span className="status-dot" /> Live data</span>} />
-        {requests.length ? <div className="request-table"><div className="request-head"><span>Method</span><span>Route</span><span>Status</span><span>When</span></div>{requests.slice(0, 5).map((request, index) => <div className="request-row" key={`${request.created_at}-${index}`}><span className={`method method-${request.method.toLowerCase()}`}>{request.method}</span><code>{request.route}</code><span>{request.status}</span><span className="muted-cell">{formatAgo(request.created_at)}</span></div>)}</div> : <div className="empty-state">API requests will appear here after a generated organization key is used.</div>}
-      </section>
-      {isAdmin && organization && <section className="panel storage-panel"><PanelHeading icon={Building2} eyebrow="Organization" title="Workspace details" /><button className="button button-light" onClick={() => onSelectOrganization(organization.id)}>View {organization.name}</button></section>}
-    </div>
-  </>
+
+      <div className="dashboard-grid">
+        {isAdmin && !organization ? (
+          <section className="panel panel-large">
+            <PanelHeading
+              icon={Building2}
+              eyebrow="Organizations"
+              title="Live workspaces"
+              action={
+                <button className="text-button" onClick={() => navigate('organizations')}>
+                  Manage <ArrowUpRight size={14} />
+                </button>
+              }
+            />
+            {organizations.length ? (
+              organizations.slice(0, 5).map((item) => (
+                <button className="organization-row" key={item.id} onClick={() => onSelectOrganization(item.id)}>
+                  <span className="organization-cell">
+                    <span className="org-avatar">{item.initials}</span>
+                    <span>
+                      <strong>{item.name}</strong>
+                      <small>{item.id}</small>
+                    </span>
+                  </span>
+                  <span className="org-number">{item.image_count} images</span>
+                  <span className="org-number">{formatBytes(item.storage_used_bytes)}</span>
+                  <ArrowUpRight size={15} />
+                </button>
+              ))
+            ) : (
+              <div className="empty-state">No organizations have been created yet.</div>
+            )}
+          </section>
+        ) : (
+          <section className="panel panel-large">
+            <PanelHeading
+              icon={FileImage}
+              eyebrow="Library"
+              title="Recent optimized images"
+              action={
+                <button className="text-button" onClick={() => navigate('images')}>
+                  View library <ArrowUpRight size={14} />
+                </button>
+              }
+            />
+            {images.length ? (
+              <div className="asset-table">
+                <div className="asset-table-head">
+                  <span>Asset</span>
+                  <span>Size</span>
+                  <span>Uploaded</span>
+                  <span>Status</span>
+                  <span />
+                </div>
+                {images.slice(0, 5).map((image) => (
+                  <AssetRow key={image.id} image={image} />
+                ))}
+              </div>
+            ) : (
+              <EmptyState title="No images yet" message="Upload an image to see it appear in this workspace." />
+            )}
+          </section>
+        )}
+        <section className="panel endpoint-panel">
+          <PanelHeading icon={Code2} eyebrow="Developer access" title="Upload endpoint" />
+          <div className="endpoint-url">
+            POST <span>/v1/images</span>
+          </div>
+          <p className="panel-copy">Upload files using a server-side organization API key.</p>
+          <div className="code-snippet">
+            <div className="code-topline">
+              <span>cURL</span>
+            </div>
+            <pre>
+              <code>{`curl -X POST ${API_BASE_URL}/v1/images \\\n  -H "Authorization: Bearer $DENIVAPX_TOKEN" \\\n  -F "file=@./image.jpg"`}</code>
+            </pre>
+          </div>
+          <button className="button button-light button-full" onClick={() => navigate('api-access')}>
+            <KeyRound size={15} /> Manage API keys
+          </button>
+        </section>
+        <section className="panel activity-panel">
+          <PanelHeading
+            icon={Activity}
+            eyebrow="API telemetry"
+            title="Recent requests"
+            action={
+              <span className="live-label">
+                <span className="status-dot" /> Live data
+              </span>
+            }
+          />
+          {requests.length ? (
+            <div className="request-table">
+              <div className="request-head">
+                <span>Method</span>
+                <span>Route</span>
+                <span>Status</span>
+                <span>Duration</span>
+                <span>When</span>
+              </div>
+              {requests.slice(0, 5).map((request, index) => (
+                <div className="request-row" key={`${request.created_at}-${index}`}>
+                  <span className={`method method-${request.method.toLowerCase()}`}>{request.method}</span>
+                  <code>{request.route}</code>
+                  <span>{request.status}</span>
+                  <span>{request.duration_ms} ms</span>
+                  <span className="muted-cell">{formatAgo(request.created_at)}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-state">API requests will appear here after activity begins.</div>
+          )}
+        </section>
+      </div>
+    </>
+  )
 }
 
-function StatCard({ label, value, detail, icon: Icon }: { label: string; value: string; detail: string; icon: typeof Activity }) {
-  return <div className="stat-card"><div className="stat-top"><span>{label}</span><Icon size={16} /></div><div className="stat-value">{value}</div><div className="stat-bottom"><span>{detail}</span></div></div>
+function StatCard({
+  label,
+  value,
+  detail,
+  icon: Icon,
+}: {
+  label: string
+  value: string
+  detail: string
+  icon: typeof Activity
+}) {
+  return (
+    <div className="stat-card">
+      <div className="stat-top">
+        <span>{label}</span>
+        <Icon size={16} />
+      </div>
+      <div className="stat-value">{value}</div>
+      <div className="stat-bottom">
+        <span>{detail}</span>
+      </div>
+    </div>
+  )
 }
 
 function AssetRow({ image }: { image: ImageRecord }) {
-  return <div className="asset-row"><div className="asset-name"><div className="asset-thumb"><FileImage size={18} /></div><div><strong>{image.filename}</strong><span>{image.id}</span></div></div><span className="asset-size">{formatBytes(image.size_bytes)}</span><span className="asset-date">{formatDate(image.created_at)}</span><span className="status-tag ready"><Check size={12} /> stored</span><a className="icon-button tiny" href={image.url} target="_blank" rel="noreferrer" aria-label={`Open ${image.filename}`}><ArrowUpRight size={15} /></a></div>
+  return (
+    <div className="asset-row">
+      <div className="asset-name">
+        <div className="asset-thumb">
+          <FileImage size={18} />
+        </div>
+        <div>
+          <strong>{image.filename}</strong>
+          <span>
+            {image.width && image.height ? `${image.width}×${image.height}` : image.id}
+            {image.savings_pct ? ` · -${image.savings_pct}% saved` : ''}
+          </span>
+        </div>
+      </div>
+      <span className="asset-size">{formatBytes(image.size_bytes)}</span>
+      <span className="asset-date">{formatDate(image.created_at)}</span>
+      <span className="status-tag ready">
+        <Check size={12} /> {image.exif_stripped ? 'clean' : 'stored'}
+      </span>
+      <a
+        className="icon-button tiny"
+        href={image.url}
+        target="_blank"
+        rel="noreferrer"
+        aria-label={`Open ${image.filename}`}
+      >
+        <ArrowUpRight size={15} />
+      </a>
+    </div>
+  )
 }
 
 function ImagesPage({
-  images, searchTerm, setSearchTerm, openUpload, deleteImage, copyText,
+  images,
+  searchTerm,
+  setSearchTerm,
+  openUpload,
+  deleteImage,
+  confirmDeleteImageId,
+  cancelDelete,
+  copyText,
 }: {
   images: ImageRecord[]
   searchTerm: string
   setSearchTerm: (value: string) => void
   openUpload: () => void
   deleteImage: (image: ImageRecord) => void
+  confirmDeleteImageId: string | null
+  cancelDelete: () => void
   copyText: (value: string, message: string) => void
 }) {
-  return <>
-    <PageIntro eyebrow="Live image library" title="Stored images" description="Browse images persisted by the API and copy their delivery URLs." actions={<button className="button button-dark" onClick={openUpload}><Upload size={16} /> Upload image</button>} />
-    <div className="library-toolbar"><div className="search-box"><Search size={16} /><input value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Search filename, title, or image ID" /></div><div className="toolbar-meta"><span>{images.length} loaded</span></div></div>
-    <section className="panel library-panel">
-      {images.length ? <>
-        <div className="library-table-head"><span>Image</span><span>Content type</span><span>Size</span><span>Delivery URL</span><span>Uploaded</span><span /></div>
-        {images.map((image) => <div className="library-row" key={image.id}>
-          <div className="library-image-cell"><a href={image.url} target="_blank" rel="noreferrer"><img className="asset-thumb large" src={image.url} alt="" /></a><div><strong>{image.filename}</strong><span>{image.title || image.id}</span></div></div>
-          <span className="muted-cell">{image.content_type}</span><span className="muted-cell">{formatBytes(image.size_bytes)}</span>
-          <button className="url-cell" onClick={() => void copyText(image.url, 'Delivery URL copied.')}><span>{image.url}</span><Copy size={14} /></button>
-          <span className="org-date">{formatDate(image.created_at)}</span><button className="icon-button tiny" aria-label={`Delete ${image.filename}`} onClick={() => deleteImage(image)}><Trash2 size={14} /></button>
-        </div>)}
-      </> : <EmptyState title="No matching images" message="Images uploaded to this workspace will be listed here." />}
-    </section>
-  </>
+  return (
+    <>
+      <PageIntro
+        eyebrow="Live image library"
+        title="Stored & optimized images"
+        description="Browse processed assets, compression savings, EXIF status, and responsive variants."
+        actions={
+          <button className="button button-dark" onClick={openUpload}>
+            <Upload size={16} /> Upload image
+          </button>
+        }
+      />
+      <div className="library-toolbar">
+        <div className="search-box">
+          <Search size={16} />
+          <input
+            value={searchTerm}
+            onChange={(event) => setSearchTerm(event.target.value)}
+            placeholder="Search filename, title, or image ID"
+          />
+        </div>
+        <div className="toolbar-meta">
+          <span>{images.length} loaded</span>
+        </div>
+      </div>
+      <section className="panel library-panel">
+        {images.length ? (
+          <>
+            <div className="library-table-head">
+              <span>Image & variants</span>
+              <span>Type & dimensions</span>
+              <span>Optimized size</span>
+              <span>Delivery URL</span>
+              <span>Uploaded</span>
+              <span />
+            </div>
+            {images.map((image) => (
+              <div className="library-row" key={image.id}>
+                <div className="library-image-cell">
+                  <a href={image.url} target="_blank" rel="noreferrer">
+                    <img className="asset-thumb large" src={image.url} alt="" />
+                  </a>
+                  <div>
+                    <strong>{image.filename}</strong>
+                    <span>
+                      {image.title || image.id}
+                      {image.exif_stripped ? ' · EXIF stripped' : ''}
+                    </span>
+                    {image.variants && image.variants.length > 0 && (
+                      <div className="variant-row">
+                        {image.variants.map((variant) => (
+                          <button
+                            key={variant.name}
+                            type="button"
+                            className="variant-chip"
+                            onClick={() => void copyText(variant.url, `${variant.name} variant URL copied.`)}
+                            title={`${variant.width}×${variant.height} (${formatBytes(variant.size_bytes)})`}
+                          >
+                            {variant.name} {variant.width}w <Copy size={10} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <span className="muted-cell">
+                  {image.content_type}
+                  {image.width && image.height ? ` · ${image.width}×${image.height}` : ''}
+                </span>
+                <span className="muted-cell">
+                  {formatBytes(image.size_bytes)}
+                  {image.savings_pct && image.savings_pct > 0 ? (
+                    <span className="savings-badge" style={{ marginLeft: 6 }}>
+                      -{image.savings_pct}%
+                    </span>
+                  ) : null}
+                </span>
+                <button className="url-cell" onClick={() => void copyText(image.url, 'Delivery URL copied.')}>
+                  <span>{image.url}</span>
+                  <Copy size={14} />
+                </button>
+                <span className="org-date">{formatDate(image.created_at)}</span>
+                {confirmDeleteImageId === image.id ? (
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className="button button-danger"
+                      style={{ minHeight: 28, padding: '0 8px' }}
+                      onClick={() => deleteImage(image)}
+                    >
+                      Confirm
+                    </button>
+                    <button className="icon-button tiny" onClick={cancelDelete} aria-label="Cancel delete">
+                      <X size={14} />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    className="icon-button tiny"
+                    aria-label={`Delete ${image.filename}`}
+                    onClick={() => deleteImage(image)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </>
+        ) : (
+          <EmptyState title="No matching images" message="Images uploaded to this workspace will be listed here." />
+        )}
+      </section>
+    </>
+  )
 }
 
 function OrganizationsPage({
-  organizations, openOrganization, createOrganization, isAdmin,
+  organizations,
+  openOrganization,
+  createOrganization,
+  isAdmin,
 }: {
   organizations: Organization[]
   openOrganization: (organizationId: string) => void
   createOrganization: () => void
   isAdmin: boolean
 }) {
-  return <>
-    <PageIntro eyebrow={isAdmin ? 'Platform organization directory' : 'Your organization workspaces'} title={isAdmin ? 'Live organizations' : 'Your organizations'} description={isAdmin ? 'All organizations and their image usage, loaded from the server.' : 'Create and switch between your private workspaces. Each workspace has separate images, API keys, and settings.'} actions={<button className="button button-dark" onClick={createOrganization}><Plus size={16} /> Create organization</button>} />
-    <div className="org-summary-strip"><div><span>Organizations</span><strong>{organizations.length}</strong></div><div><span>Active</span><strong>{organizations.filter((organization) => organization.status === 'active').length}</strong></div><div><span>Images stored</span><strong>{organizations.reduce((count, organization) => count + organization.image_count, 0)}</strong></div><div><span>Storage used</span><strong>{formatBytes(organizations.reduce((bytes, organization) => bytes + organization.storage_used_bytes, 0))}</strong></div></div>
-    <section className="panel organization-panel">
-      <div className="organization-table-head"><span>Organization</span><span>API keys</span><span>Images</span><span>Storage</span><span>Last activity</span><span>Status</span><span /></div>
-      {organizations.length ? organizations.map((organization) => <button className="organization-row" key={organization.id} onClick={() => openOrganization(organization.id)}>
-        <span className="organization-cell"><span className="org-avatar">{organization.initials}</span><span><strong>{organization.name}</strong><small>{organization.id} · {formatDate(organization.created)}</small></span></span>
-        <code className="org-key">{organization.access_key}</code><span className="org-number">{organization.image_count.toLocaleString()}</span>
-        <span className="org-number">{formatBytes(organization.storage_used_bytes)} <small>/ {formatBytes(organization.storage_limit_bytes)}</small></span>
-        <span className="org-date">{formatDate(organization.last_active)}</span><span className="status-tag ready"><span className="status-dot" />{organization.status}</span><ArrowUpRight size={15} />
-      </button>) : <EmptyState title={isAdmin ? 'No organizations' : 'No workspaces yet'} message={isAdmin ? 'Create an organization to get started.' : 'Create your first private organization workspace to get started.'} />}
-    </section>
-  </>
+  return (
+    <>
+      <PageIntro
+        eyebrow={isAdmin ? 'Platform organization directory' : 'Your organization workspaces'}
+        title={isAdmin ? 'Live organizations' : 'Your organizations'}
+        description={
+          isAdmin
+            ? 'All organizations and their image usage, loaded from the server.'
+            : 'Create and switch between your private workspaces. Each workspace has separate images, API keys, and policies.'
+        }
+        actions={
+          <button className="button button-dark" onClick={createOrganization}>
+            <Plus size={16} /> Create organization
+          </button>
+        }
+      />
+      <div className="org-summary-strip">
+        <div>
+          <span>Organizations</span>
+          <strong>{organizations.length}</strong>
+        </div>
+        <div>
+          <span>Active</span>
+          <strong>{organizations.filter((organization) => organization.status === 'active').length}</strong>
+        </div>
+        <div>
+          <span>Images stored</span>
+          <strong>{organizations.reduce((count, organization) => count + organization.image_count, 0)}</strong>
+        </div>
+        <div>
+          <span>Storage used</span>
+          <strong>
+            {formatBytes(organizations.reduce((bytes, organization) => bytes + organization.storage_used_bytes, 0))}
+          </strong>
+        </div>
+      </div>
+      <section className="panel organization-panel">
+        <div className="organization-table-head">
+          <span>Organization</span>
+          <span>API keys</span>
+          <span>Images</span>
+          <span>Storage</span>
+          <span>Last activity</span>
+          <span>Status</span>
+          <span />
+        </div>
+        {organizations.length ? (
+          organizations.map((organization) => (
+            <button
+              className="organization-row"
+              key={organization.id}
+              onClick={() => openOrganization(organization.id)}
+            >
+              <span className="organization-cell">
+                <span className="org-avatar" style={{ background: organization.color }}>
+                  {organization.initials}
+                </span>
+                <span>
+                  <strong>{organization.name}</strong>
+                  <small>
+                    {organization.id} · {organization.storage_driver || 'DVX_OBJECT_STORE'}
+                  </small>
+                </span>
+              </span>
+              <code className="org-key">{organization.access_key}</code>
+              <span className="org-number">{organization.image_count.toLocaleString()}</span>
+              <span className="org-number">
+                {formatBytes(organization.storage_used_bytes)}{' '}
+                <small>/ {formatBytes(organization.storage_limit_bytes)}</small>
+              </span>
+              <span className="org-date">{formatDate(organization.last_active)}</span>
+              <span className="status-tag ready">
+                <span className="status-dot" />
+                {organization.status}
+              </span>
+              <ArrowUpRight size={15} />
+            </button>
+          ))
+        ) : (
+          <EmptyState
+            title={isAdmin ? 'No organizations' : 'No workspaces yet'}
+            message={
+              isAdmin
+                ? 'Create an organization to get started.'
+                : 'Create your first private organization workspace to get started.'
+            }
+          />
+        )}
+      </section>
+    </>
+  )
 }
 
 function OrganizationDetailPage({
-  organization, images, apiKeys, oneTimeKey, showToken, setShowToken, openUpload, copyText, clearOneTimeKey, revokeApiKey, createApiKey, back,
+  organization,
+  images,
+  apiKeys,
+  oneTimeKey,
+  showToken,
+  setShowToken,
+  openUpload,
+  copyText,
+  clearOneTimeKey,
+  revokeApiKey,
+  confirmRevokeKeyId,
+  cancelRevoke,
+  createApiKey,
+  back,
 }: {
   organization: Organization
   images: ImageRecord[]
@@ -790,23 +1933,98 @@ function OrganizationDetailPage({
   copyText: (value: string, message: string) => void
   clearOneTimeKey: () => void
   revokeApiKey: (key: ApiKey) => void
+  confirmRevokeKeyId: string | null
+  cancelRevoke: () => void
   createApiKey: () => void
   back: () => void
 }) {
-  return <>
-    <div className="detail-back"><button className="text-button" onClick={back}>← All organizations</button></div>
-    <PageIntro eyebrow="Live organization account" title={organization.name} description={`Persisted workspace data for ${organization.slug}.`} actions={<button className="button button-dark" onClick={openUpload}><Upload size={16} /> Upload image</button>} />
-    {oneTimeKey && <OneTimeKey token={oneTimeKey} show={showToken} setShow={setShowToken} copyText={copyText} clear={clearOneTimeKey} />}
-    <div className="org-detail-grid">
-      <section className="panel org-metrics-panel"><div className="org-metric"><span>Image count</span><strong>{organization.image_count.toLocaleString()}</strong></div><div className="org-metric"><span>Storage used</span><strong>{formatBytes(organization.storage_used_bytes)}</strong></div><div className="org-metric"><span>Storage limit</span><strong>{formatBytes(organization.storage_limit_bytes)}</strong></div></section>
-      <section className="panel org-key-panel"><PanelHeading icon={KeyRound} eyebrow="API access" title="Organization keys" action={<button className="button button-light" onClick={createApiKey}><Plus size={14} /> Create key</button>} />{apiKeys.map((key) => <KeyRow key={key.id} apiKey={key} revoke={() => revokeApiKey(key)} />)}{!apiKeys.length && <div className="empty-state">No API keys are available.</div>}</section>
-    </div>
-    <section className="panel org-images-panel"><PanelHeading icon={FileImage} eyebrow="Database records" title={`${organization.name} images`} action={<span className="panel-count">{images.length} loaded</span>} />{images.length ? images.map((image) => <AssetRow key={image.id} image={image} />) : <EmptyState title="No uploads yet" message="This organization's uploaded images will appear here." />}</section>
-  </>
+  return (
+    <>
+      <div className="detail-back">
+        <button className="text-button" onClick={back}>
+          ← All organizations
+        </button>
+      </div>
+      <PageIntro
+        eyebrow="Live organization account"
+        title={organization.name}
+        description={`Persisted workspace data for ${organization.slug}.`}
+        actions={
+          <button className="button button-dark" onClick={openUpload}>
+            <Upload size={16} /> Upload image
+          </button>
+        }
+      />
+      {oneTimeKey && (
+        <OneTimeKey
+          token={oneTimeKey}
+          show={showToken}
+          setShow={setShowToken}
+          copyText={copyText}
+          clear={clearOneTimeKey}
+        />
+      )}
+      <div className="org-detail-grid">
+        <section className="panel org-metrics-panel">
+          <div className="org-metric">
+            <span>Image count</span>
+            <strong>{organization.image_count.toLocaleString()}</strong>
+          </div>
+          <div className="org-metric">
+            <span>Storage used</span>
+            <strong>{formatBytes(organization.storage_used_bytes)}</strong>
+          </div>
+          <div className="org-metric">
+            <span>Storage limit</span>
+            <strong>{formatBytes(organization.storage_limit_bytes)}</strong>
+          </div>
+        </section>
+        <section className="panel org-key-panel">
+          <PanelHeading
+            icon={KeyRound}
+            eyebrow="API access"
+            title="Organization keys"
+            action={
+              <button className="button button-light" onClick={createApiKey}>
+                <Plus size={14} /> Create key
+              </button>
+            }
+          />
+          {apiKeys.map((key) => (
+            <KeyRow
+              key={key.id}
+              apiKey={key}
+              revoke={() => revokeApiKey(key)}
+              confirming={confirmRevokeKeyId === key.id}
+              cancelRevoke={cancelRevoke}
+            />
+          ))}
+          {!apiKeys.length && <div className="empty-state">No API keys are available.</div>}
+        </section>
+      </div>
+      <section className="panel org-images-panel">
+        <PanelHeading
+          icon={FileImage}
+          eyebrow="Stored records"
+          title={`${organization.name} images`}
+          action={<span className="panel-count">{images.length} loaded</span>}
+        />
+        {images.length ? (
+          images.map((image) => <AssetRow key={image.id} image={image} />)
+        ) : (
+          <EmptyState title="No uploads yet" message="This organization's uploaded images will appear here." />
+        )}
+      </section>
+    </>
+  )
 }
 
 function OneTimeKey({
-  token, show, setShow, copyText, clear,
+  token,
+  show,
+  setShow,
+  copyText,
+  clear,
 }: {
   token: string
   show: boolean
@@ -814,15 +2032,88 @@ function OneTimeKey({
   copyText: (value: string, message: string) => void
   clear: () => void
 }) {
-  return <div className="one-time-key"><div><div className="eyebrow">Copy this key now</div><strong>Secret shown once</strong><span>The server stores only its hash. You cannot retrieve the full key later.</span></div><code>{show ? token : `${token.slice(0, 12)}••••••••••••`}</code><button className="button button-light" onClick={() => setShow(!show)}>{show ? 'Hide' : 'Reveal'}</button><button className="button button-dark" onClick={() => { void copyText(token, 'API key copied.'); clear() }}><Copy size={14} /> Copy and dismiss</button></div>
+  return (
+    <div className="one-time-key">
+      <div>
+        <div className="eyebrow">Copy this key now</div>
+        <strong>Secret shown once</strong>
+        <span>The server stores only its hash. You cannot retrieve the full key later.</span>
+      </div>
+      <code>{show ? token : `${token.slice(0, 12)}••••••••••••`}</code>
+      <button className="button button-light" onClick={() => setShow(!show)}>
+        {show ? 'Hide' : 'Reveal'}
+      </button>
+      <button
+        className="button button-dark"
+        onClick={() => {
+          void copyText(token, 'API key copied.')
+          clear()
+        }}
+      >
+        <Copy size={14} /> Copy and dismiss
+      </button>
+    </div>
+  )
 }
 
-function KeyRow({ apiKey, revoke }: { apiKey: ApiKey; revoke: () => void }) {
-  return <div className="token-row"><div className="token-status"><span className={`status-dot ${apiKey.revoked ? 'revoked-dot' : ''}`} /><div><strong>{apiKey.name}</strong><span>{apiKey.revoked ? 'Revoked' : `Created ${formatDate(apiKey.created_at)} · Last used ${formatDate(apiKey.last_used_at)}`}</span></div></div><code>{apiKey.prefix}••••••••</code>{!apiKey.revoked && <button className="button button-danger" onClick={revoke}><Trash2 size={14} /> Revoke</button>}{apiKey.revoked && <span className="status-tag processing">revoked</span>}</div>
+function KeyRow({
+  apiKey,
+  revoke,
+  confirming,
+  cancelRevoke,
+}: {
+  apiKey: ApiKey
+  revoke: () => void
+  confirming: boolean
+  cancelRevoke: () => void
+}) {
+  return (
+    <div className="token-row">
+      <div className="token-status">
+        <span className={`status-dot ${apiKey.revoked ? 'revoked-dot' : ''}`} />
+        <div>
+          <strong>{apiKey.name}</strong>
+          <span>
+            {apiKey.revoked
+              ? 'Revoked'
+              : `Created ${formatDate(apiKey.created_at)} · Last used ${formatDate(apiKey.last_used_at)}`}
+          </span>
+        </div>
+      </div>
+      <code>{apiKey.prefix}••••••••</code>
+      {!apiKey.revoked && confirming && (
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button className="button button-danger" onClick={revoke}>
+            Confirm revoke
+          </button>
+          <button className="button button-light" onClick={cancelRevoke}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {!apiKey.revoked && !confirming && (
+        <button className="button button-danger" onClick={revoke}>
+          <Trash2 size={14} /> Revoke
+        </button>
+      )}
+      {apiKey.revoked && <span className="status-tag processing">revoked</span>}
+    </div>
+  )
 }
 
 function ApiAccessPage({
-  organization, apiKeys, oneTimeKey, showToken, setShowToken, createApiKey, revokeApiKey, copyText, requests, clearOneTimeKey,
+  organization,
+  apiKeys,
+  oneTimeKey,
+  showToken,
+  setShowToken,
+  createApiKey,
+  revokeApiKey,
+  confirmRevokeKeyId,
+  cancelRevoke,
+  copyText,
+  requests,
+  clearOneTimeKey,
 }: {
   organization: Organization | null
   apiKeys: ApiKey[]
@@ -831,57 +2122,870 @@ function ApiAccessPage({
   setShowToken: (value: boolean) => void
   createApiKey: () => void
   revokeApiKey: (key: ApiKey) => void
+  confirmRevokeKeyId: string | null
+  cancelRevoke: () => void
   copyText: (value: string, message: string) => void
   requests: RequestRecord[]
   clearOneTimeKey: () => void
 }) {
-  return <>
-    <PageIntro eyebrow="Live developer access" title="Organization API keys" description="Create and revoke keys persisted by the server. Secret values are only returned once." actions={<button className="button button-dark" disabled={!organization} onClick={createApiKey}><Plus size={16} /> Create API key</button>} />
-    {oneTimeKey && <OneTimeKey token={oneTimeKey} show={showToken} setShow={setShowToken} copyText={copyText} clear={clearOneTimeKey} />}
-    <section className="panel token-panel"><PanelHeading icon={KeyRound} eyebrow="Credentials" title={organization?.name ?? 'Select an organization'} action={<span className="secure-label"><LockKeyhole size={13} /> Hashed at rest</span>} /><p className="panel-copy">Use bearer tokens only in server-side applications. Do not expose them in browser code or public repositories.</p>{apiKeys.map((key) => <KeyRow key={key.id} apiKey={key} revoke={() => revokeApiKey(key)} />)}{!apiKeys.length && <div className="empty-state">No API keys created yet.</div>}</section>
-    <section className="panel sdk-panel"><PanelHeading icon={Code2} eyebrow="Integration" title="Use a generated key" /><div className="code-snippet"><div className="code-topline"><span>cURL</span><button className="code-copy" onClick={() => void copyText(`curl -X POST ${API_BASE_URL}/v1/images -H "Authorization: Bearer $DENIVAPX_TOKEN" -F "file=@./image.jpg"`, 'Example copied.')}><Copy size={13} /></button></div><pre><code>{`curl -X POST ${API_BASE_URL}/v1/images \\\n  -H "Authorization: Bearer $DENIVAPX_TOKEN" \\\n  -F "file=@./image.jpg"`}</code></pre></div><p className="security-note"><ShieldCheck size={15} /><span>SDK access uses organization keys. Dashboard login is handled separately through Neon Auth.</span></p></section>
-    <section className="panel request-panel"><PanelHeading icon={Activity} eyebrow="Recent API usage" title="Request activity" />{requests.length ? requests.map((request, index) => <div className="request-row" key={`${request.created_at}-${index}`}><span className={`method method-${request.method.toLowerCase()}`}>{request.method}</span><code>{request.route}</code><span>{request.status}</span><span>{request.duration_ms} ms</span><span>{formatAgo(request.created_at)}</span></div>) : <div className="empty-state">Requests made with generated organization keys appear after the first SDK/API call.</div>}</section>
-  </>
+  return (
+    <>
+      <PageIntro
+        eyebrow="Live developer access"
+        title="Organization API keys"
+        description="Create and revoke keys persisted by the server. Secret values are only returned once."
+        actions={
+          <button className="button button-dark" disabled={!organization} onClick={createApiKey}>
+            <Plus size={16} /> Create API key
+          </button>
+        }
+      />
+      {oneTimeKey && (
+        <OneTimeKey
+          token={oneTimeKey}
+          show={showToken}
+          setShow={setShowToken}
+          copyText={copyText}
+          clear={clearOneTimeKey}
+        />
+      )}
+      <section className="panel token-panel">
+        <PanelHeading
+          icon={KeyRound}
+          eyebrow="Credentials"
+          title={organization?.name ?? 'Select an organization'}
+          action={
+            <span className="secure-label">
+              <LockKeyhole size={13} /> Hashed at rest
+            </span>
+          }
+        />
+        <p className="panel-copy">
+          Use bearer tokens only in server-side applications. Do not expose them in browser code or public repositories.
+        </p>
+        {apiKeys.map((key) => (
+          <KeyRow
+            key={key.id}
+            apiKey={key}
+            revoke={() => revokeApiKey(key)}
+            confirming={confirmRevokeKeyId === key.id}
+            cancelRevoke={cancelRevoke}
+          />
+        ))}
+        {!apiKeys.length && <div className="empty-state">No API keys created yet.</div>}
+      </section>
+      <section className="panel sdk-panel">
+        <PanelHeading icon={Code2} eyebrow="Integration" title="Use a generated key" />
+        <div className="code-snippet">
+          <div className="code-topline">
+            <span>cURL</span>
+            <button
+              className="code-copy"
+              onClick={() =>
+                void copyText(
+                  `curl -X POST ${API_BASE_URL}/v1/images -H "Authorization: Bearer $DENIVAPX_TOKEN" -F "file=@./image.jpg"`,
+                  'Example copied.',
+                )
+              }
+            >
+              <Copy size={13} />
+            </button>
+          </div>
+          <pre>
+            <code>{`curl -X POST ${API_BASE_URL}/v1/images \\\n  -H "Authorization: Bearer $DENIVAPX_TOKEN" \\\n  -F "file=@./image.jpg"`}</code>
+          </pre>
+        </div>
+        <p className="security-note">
+          <ShieldCheck size={15} />
+          <span>SDK access uses organization keys. Dashboard sessions are verified separately by the Denivapx control plane.</span>
+        </p>
+      </section>
+      <section className="panel request-panel">
+        <PanelHeading icon={Activity} eyebrow="Recent API usage" title="Request activity" />
+        {requests.length ? (
+          requests.map((request, index) => (
+            <div className="request-row" key={`${request.created_at}-${index}`}>
+              <span className={`method method-${request.method.toLowerCase()}`}>{request.method}</span>
+              <code>{request.route}</code>
+              <span>{request.status}</span>
+              <span>{request.duration_ms} ms</span>
+              <span>{formatAgo(request.created_at)}</span>
+            </div>
+          ))
+        ) : (
+          <div className="empty-state">
+            Requests made with generated organization keys appear after the first SDK/API call.
+          </div>
+        )}
+      </section>
+    </>
+  )
 }
 
-function SettingsPage({
-  filenameStrategy, setFilenameStrategy, maxUploadBytes, setMaxUploadBytes, storageLimitBytes, setStorageLimitBytes, usedBytes, provider, saving, allowedExtensions, saveSettings,
+function ToggleRow({
+  title,
+  description,
+  checked,
+  onChange,
 }: {
+  title: string
+  description: string
+  checked: boolean
+  onChange: (next: boolean) => void
+}) {
+  return (
+    <div className="toggle-row">
+      <div>
+        <strong>{title}</strong>
+        <span>{description}</span>
+      </div>
+      <button
+        type="button"
+        className={`switch-btn ${checked ? 'on' : ''}`}
+        role="switch"
+        aria-checked={checked}
+        onClick={() => onChange(!checked)}
+      >
+        {checked ? 'Enabled' : 'Off'}
+      </button>
+    </div>
+  )
+}
+
+function SettingsPage(props: {
+  organization: Organization
+  activeTab: SettingsTab
+  setActiveTab: (tab: SettingsTab) => void
   filenameStrategy: 'title' | 'id'
-  setFilenameStrategy: (value: 'title' | 'id') => void
+  setFilenameStrategy: (v: 'title' | 'id') => void
   maxUploadBytes: number
-  setMaxUploadBytes: (value: number) => void
+  setMaxUploadBytes: (v: number) => void
   storageLimitBytes: number
-  setStorageLimitBytes: (value: number) => void
+  setStorageLimitBytes: (v: number) => void
+  monthlyWriteOpsLimit: number
+  setMonthlyWriteOpsLimit: (v: number) => void
+  monthlyReadOpsLimit: number
+  setMonthlyReadOpsLimit: (v: number) => void
+  monthlySpendCapUsd: number
+  setMonthlySpendCapUsd: (v: number) => void
   usedBytes: number
-  provider: string
-  saving: boolean
   allowedExtensions: string[]
+  autoConvertFormat: 'original' | 'webp' | 'avif' | 'jpeg' | 'png'
+  setAutoConvertFormat: (v: 'original' | 'webp' | 'avif' | 'jpeg' | 'png') => void
+  compressionQuality: number
+  setCompressionQuality: (v: number) => void
+  lossless: boolean
+  setLossless: (v: boolean) => void
+  maxWidth: number
+  setMaxWidth: (v: number) => void
+  maxHeight: number
+  setMaxHeight: (v: number) => void
+  stripExif: boolean
+  setStripExif: (v: boolean) => void
+  generateVariants: boolean
+  setGenerateVariants: (v: boolean) => void
+  customDomain: string
+  setCustomDomain: (v: string) => void
+  allowedOriginsText: string
+  setAllowedOriginsText: (v: string) => void
+  enforceOriginAllowlist: boolean
+  setEnforceOriginAllowlist: (v: boolean) => void
+  requireSignedUrls: boolean
+  setRequireSignedUrls: (v: boolean) => void
+  urlTtlSeconds: number
+  setUrlTtlSeconds: (v: number) => void
+  cacheControlTtlSeconds: number
+  setCacheControlTtlSeconds: (v: number) => void
+  storageDriver: DvxStorageDriver
+  setStorageDriver: (v: DvxStorageDriver) => void
+  objectStoreEndpoint: string
+  setObjectStoreEndpoint: (v: string) => void
+  objectStoreBucket: string
+  setObjectStoreBucket: (v: string) => void
+  objectStoreRegion: string
+  setObjectStoreRegion: (v: string) => void
+  objectStoreAccessKey: string
+  setObjectStoreAccessKey: (v: string) => void
+  objectStoreSecretKey: string
+  setObjectStoreSecretKey: (v: string) => void
+  hasObjectStoreCredentials: boolean
+  retentionDays: string
+  setRetentionDays: (v: string) => void
+  capacityPolicy: 'block' | 'prune_oldest'
+  setCapacityPolicy: (v: 'block' | 'prune_oldest') => void
+  alertThresholdPct: number
+  setAlertThresholdPct: (v: number) => void
+  webhookUrl: string
+  setWebhookUrl: (v: string) => void
+  webhookSecret: string
+  setWebhookSecret: (v: string) => void
+  hasWebhookSecret: boolean
+  webhookEvents: WebhookEventType[]
+  setWebhookEvents: (v: WebhookEventType[]) => void
+  webhookDeliveries: WebhookDeliveryRecord[]
+  auditLogs: AuditLogRecord[]
+  profileName: string
+  setProfileName: (v: string) => void
+  profileColor: string
+  setProfileColor: (v: string) => void
+  saveProfile: () => void
+  purgeConfirmInput: string
+  setPurgeConfirmInput: (v: string) => void
+  purgeImages: () => void
+  deleteOrgConfirmInput: string
+  setDeleteOrgConfirmInput: (v: string) => void
+  deleteOrganization: () => void
+  saving: boolean
   saveSettings: () => void
 }) {
-  const uploadMegabytes = Math.round(maxUploadBytes / 1024 ** 2)
-  const storageGigabytes = Math.round(storageLimitBytes / 1024 ** 3)
-  return <>
-    <PageIntro eyebrow="Persisted workspace settings" title="Upload and storage policy" description="Changes are saved to the organization record and enforced by the API." actions={<button className="button button-dark" disabled={saving} onClick={saveSettings}>{saving ? 'Saving…' : 'Save changes'}</button>} />
-    <div className="settings-grid">
-      <section className="panel settings-panel"><PanelHeading icon={Settings2} eyebrow="Upload policy" title="Image behavior" /><div className="form-stack">
-        <label className="field"><span>Filename strategy</span><select value={filenameStrategy} onChange={(event) => setFilenameStrategy(event.target.value as 'title' | 'id')}><option value="title">Title slug</option><option value="id">Immutable image ID</option></select></label>
-        <label className="field"><span>Maximum upload size</span><select value={uploadMegabytes} onChange={(event) => setMaxUploadBytes(Number(event.target.value) * 1024 ** 2)}>{[5, 10, 25, 50].map((size) => <option key={size} value={size}>{size} MB</option>)}</select></label>
-        <label className="field"><span>Accepted formats</span><input value={allowedExtensions.map((extension) => extension.toUpperCase()).join(', ')} readOnly /></label>
-      </div></section>
-      <section className="panel settings-panel"><PanelHeading icon={Database} eyebrow="Storage provider" title={provider} /><div className="provider-card"><div className="provider-icon"><HardDrive size={18} /></div><div><strong>Active on server</strong><span>Provider selection is configured using server environment variables.</span></div><span className="connected-chip"><Check size={12} /> active</span></div></section>
-      <section className="panel settings-panel settings-wide"><PanelHeading icon={HardDrive} eyebrow="Capacity policy" title="Organization storage limit" action={<span className="setting-value">{storageGigabytes} GB</span>} /><div className="range-wrap"><input type="range" min="1" max="50" value={storageGigabytes} onChange={(event) => setStorageLimitBytes(Number(event.target.value) * 1024 ** 3)} /><div className="range-labels"><span>1 GB</span><span>50 GB</span></div></div><div className="capacity-breakdown"><div><span>Current usage</span><strong>{formatBytes(usedBytes)}</strong></div><div><span>Remaining</span><strong>{formatBytes(Math.max(storageLimitBytes - usedBytes, 0))}</strong></div><div><span>Limit</span><strong>{formatBytes(storageLimitBytes)}</strong></div></div></section>
-    </div>
-  </>
+  const uploadMegabytes = Math.round(props.maxUploadBytes / 1024 ** 2)
+  const storageGigabytes = Math.round(props.storageLimitBytes / 1024 ** 3)
+
+  const toggleWebhookEvent = (ev: WebhookEventType) => {
+    if (props.webhookEvents.includes(ev)) {
+      props.setWebhookEvents(props.webhookEvents.filter((item) => item !== ev))
+    } else {
+      props.setWebhookEvents([...props.webhookEvents, ev])
+    }
+  }
+
+  return (
+    <>
+      <PageIntro
+        eyebrow="Workspace control plane"
+        title="Optimization, delivery & governance"
+        description="Configure image processing, origin access controls, DVX metering quotas, lifecycle rules, and audit governance."
+        actions={
+          props.activeTab !== 'governance' ? (
+            <button className="button button-dark" disabled={props.saving} onClick={props.saveSettings}>
+              {props.saving ? 'Saving…' : 'Save changes'}
+            </button>
+          ) : undefined
+        }
+      />
+
+      <div className="settings-tabs" role="tablist" aria-label="Workspace settings sections">
+        <button
+          className={`settings-tab ${props.activeTab === 'optimization' ? 'active' : ''}`}
+          onClick={() => props.setActiveTab('optimization')}
+        >
+          <Sliders size={14} /> Optimization
+        </button>
+        <button
+          className={`settings-tab ${props.activeTab === 'delivery' ? 'active' : ''}`}
+          onClick={() => props.setActiveTab('delivery')}
+        >
+          <Globe size={14} /> Delivery & Security
+        </button>
+        <button
+          className={`settings-tab ${props.activeTab === 'storage' ? 'active' : ''}`}
+          onClick={() => props.setActiveTab('storage')}
+        >
+          <HardDrive size={14} /> Storage & Quotas
+        </button>
+        <button
+          className={`settings-tab ${props.activeTab === 'webhooks' ? 'active' : ''}`}
+          onClick={() => props.setActiveTab('webhooks')}
+        >
+          <Bell size={14} /> Webhooks
+        </button>
+        <button
+          className={`settings-tab ${props.activeTab === 'governance' ? 'active' : ''}`}
+          onClick={() => props.setActiveTab('governance')}
+        >
+          <History size={14} /> Governance & Danger Zone
+        </button>
+      </div>
+
+      {props.activeTab === 'optimization' && (
+        <div className="settings-grid">
+          <section className="panel settings-panel">
+            <PanelHeading icon={Settings2} eyebrow="Upload policy" title="Naming & size constraints" />
+            <div className="form-stack">
+              <label className="field">
+                <span>Filename strategy</span>
+                <select
+                  value={props.filenameStrategy}
+                  onChange={(e) => props.setFilenameStrategy(e.target.value as 'title' | 'id')}
+                >
+                  <option value="title">Title slug</option>
+                  <option value="id">Immutable image ID</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>Maximum upload size</span>
+                <select
+                  value={uploadMegabytes}
+                  onChange={(e) => props.setMaxUploadBytes(Number(e.target.value) * 1024 ** 2)}
+                >
+                  {[5, 10, 25, 50].map((size) => (
+                    <option key={size} value={size}>
+                      {size} MB
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Accepted formats</span>
+                <input value={props.allowedExtensions.map((ext) => ext.toUpperCase()).join(', ')} readOnly />
+              </label>
+            </div>
+          </section>
+
+          <section className="panel settings-panel">
+            <PanelHeading icon={Sliders} eyebrow="Ingestion pipeline" title="Format & compression" />
+            <div className="form-stack">
+              <label className="field">
+                <span>Automatic format conversion</span>
+                <select
+                  value={props.autoConvertFormat}
+                  onChange={(e) =>
+                    props.setAutoConvertFormat(e.target.value as 'original' | 'webp' | 'avif' | 'jpeg' | 'png')
+                  }
+                >
+                  <option value="webp">WebP (recommended balance)</option>
+                  <option value="avif">AVIF (maximum compression)</option>
+                  <option value="jpeg">JPEG (universal compatibility)</option>
+                  <option value="png">PNG (lossless graphics)</option>
+                  <option value="original">Keep original format</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>
+                  Compression quality <em>({props.compressionQuality}%)</em>
+                </span>
+                <input
+                  type="range"
+                  min={10}
+                  max={100}
+                  value={props.compressionQuality}
+                  onChange={(e) => props.setCompressionQuality(Number(e.target.value))}
+                  disabled={props.lossless}
+                />
+              </label>
+              <ToggleRow
+                title="Lossless encoding"
+                description="Preserve pixel-exact fidelity when converting to WebP, AVIF, or PNG."
+                checked={props.lossless}
+                onChange={props.setLossless}
+              />
+            </div>
+          </section>
+
+          <section className="panel settings-panel settings-wide">
+            <PanelHeading icon={FileImage} eyebrow="Dimensions & privacy" title="Resolution caps, EXIF & variants" />
+            <div className="form-stack">
+              <div className="field-grid-2">
+                <label className="field">
+                  <span>Max width (px)</span>
+                  <input
+                    type="number"
+                    min={256}
+                    max={8192}
+                    value={props.maxWidth}
+                    onChange={(e) => props.setMaxWidth(Number(e.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  <span>Max height (px)</span>
+                  <input
+                    type="number"
+                    min={256}
+                    max={8192}
+                    value={props.maxHeight}
+                    onChange={(e) => props.setMaxHeight(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+              <ToggleRow
+                title="Strip EXIF & GPS metadata"
+                description="Auto-orient and strip camera, location, and PII metadata before saving."
+                checked={props.stripExif}
+                onChange={props.setStripExif}
+              />
+              <ToggleRow
+                title="Generate responsive variants"
+                description="Create thumb (320w), medium (800w), and large (1600w) presets on upload."
+                checked={props.generateVariants}
+                onChange={props.setGenerateVariants}
+              />
+            </div>
+          </section>
+        </div>
+      )}
+
+      {props.activeTab === 'delivery' && (
+        <div className="settings-grid">
+          <section className="panel settings-panel">
+            <PanelHeading icon={Globe} eyebrow="Edge delivery" title="Custom domain & Cache-Control" />
+            <div className="form-stack">
+              <label className="field">
+                <span>Custom delivery base URL</span>
+                <input
+                  type="url"
+                  placeholder="https://cdn.example.com"
+                  value={props.customDomain}
+                  onChange={(e) => props.setCustomDomain(e.target.value)}
+                />
+                <small>Optional HTTPS origin used when generating image and variant delivery URLs.</small>
+              </label>
+              <label className="field">
+                <span>Default Cache-Control / Edge TTL</span>
+                <select
+                  value={props.cacheControlTtlSeconds}
+                  onChange={(e) => props.setCacheControlTtlSeconds(Number(e.target.value))}
+                >
+                  <option value={3600}>1 hour (3600s)</option>
+                  <option value={86400}>24 hours (86400s)</option>
+                  <option value={604800}>7 days (604800s)</option>
+                  <option value={31536000}>1 year immutable (31536000s)</option>
+                </select>
+                <small>Edge 304 ETag hits do not increment origin read_ops.</small>
+              </label>
+            </div>
+          </section>
+
+          <section className="panel settings-panel">
+            <PanelHeading icon={ShieldCheck} eyebrow="Access security" title="Signed URLs & origin protection" />
+            <div className="form-stack">
+              <ToggleRow
+                title="Require signed URLs (private assets)"
+                description="Require valid HMAC exp/sig tokens or workspace bearer auth on /v1/images/:id/file."
+                checked={props.requireSignedUrls}
+                onChange={props.setRequireSignedUrls}
+              />
+              <label className="field">
+                <span>Signed URL expiration TTL</span>
+                <select
+                  value={props.urlTtlSeconds}
+                  onChange={(e) => props.setUrlTtlSeconds(Number(e.target.value))}
+                  disabled={!props.requireSignedUrls}
+                >
+                  <option value={300}>5 minutes (300s)</option>
+                  <option value={3600}>1 hour (3600s)</option>
+                  <option value={86400}>24 hours (86400s)</option>
+                  <option value={604800}>7 days (604800s)</option>
+                </select>
+              </label>
+              <ToggleRow
+                title="Enforce CORS & hotlink allowlist"
+                description="Reject disallowed Origin or Referer requests with DVX_ORIGIN_FORBIDDEN (403)."
+                checked={props.enforceOriginAllowlist}
+                onChange={props.setEnforceOriginAllowlist}
+              />
+              <label className="field">
+                <span>Allowed origins (one HTTPS/HTTP origin per line)</span>
+                <textarea
+                  rows={3}
+                  placeholder={'https://app.example.com\nhttps://www.example.com'}
+                  value={props.allowedOriginsText}
+                  onChange={(e) => props.setAllowedOriginsText(e.target.value)}
+                />
+              </label>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {props.activeTab === 'storage' && (
+        <div className="settings-grid">
+          <section className="panel settings-panel">
+            <PanelHeading icon={Database} eyebrow="Storage engine" title="DVX storage driver" />
+            <div className="form-stack">
+              <label className="field">
+                <span>Active storage driver</span>
+                <select
+                  value={props.storageDriver}
+                  onChange={(e) => props.setStorageDriver(e.target.value as DvxStorageDriver)}
+                >
+                  <option value="DVX_OBJECT_STORE">DVX_OBJECT_STORE (Managed Object Store)</option>
+                  <option value="DVX_LOCAL_FS">DVX_LOCAL_FS (Local Filesystem)</option>
+                </select>
+              </label>
+              {props.storageDriver === 'DVX_OBJECT_STORE' && (
+                <>
+                  <label className="field">
+                    <span>Object store endpoint URL</span>
+                    <input
+                      type="url"
+                      placeholder="https://store.example.com"
+                      value={props.objectStoreEndpoint}
+                      onChange={(e) => props.setObjectStoreEndpoint(e.target.value)}
+                    />
+                  </label>
+                  <div className="field-grid-2">
+                    <label className="field">
+                      <span>Bucket name</span>
+                      <input
+                        placeholder="dvx-media-prod"
+                        value={props.objectStoreBucket}
+                        onChange={(e) => props.setObjectStoreBucket(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Region</span>
+                      <input
+                        placeholder="auto"
+                        value={props.objectStoreRegion}
+                        onChange={(e) => props.setObjectStoreRegion(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="field-grid-2">
+                    <label className="field">
+                      <span>
+                        Access key ID {props.hasObjectStoreCredentials ? <em>(configured)</em> : null}
+                      </span>
+                      <input
+                        type="password"
+                        placeholder={props.hasObjectStoreCredentials ? '••••••••' : 'Enter access key'}
+                        value={props.objectStoreAccessKey}
+                        onChange={(e) => props.setObjectStoreAccessKey(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Secret key</span>
+                      <input
+                        type="password"
+                        placeholder={props.hasObjectStoreCredentials ? '••••••••' : 'Enter secret key'}
+                        value={props.objectStoreSecretKey}
+                        onChange={(e) => props.setObjectStoreSecretKey(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </>
+              )}
+            </div>
+          </section>
+
+          <section className="panel settings-panel">
+            <PanelHeading icon={Activity} eyebrow="Lifecycle & alerts" title="Retention & spend caps" />
+            <div className="form-stack">
+              <label className="field">
+                <span>Auto-expiration retention</span>
+                <select value={props.retentionDays} onChange={(e) => props.setRetentionDays(e.target.value)}>
+                  <option value="">Never expire (keep indefinitely)</option>
+                  <option value="7">7 days</option>
+                  <option value="30">30 days</option>
+                  <option value="90">90 days</option>
+                  <option value="365">365 days</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>Capacity enforcement policy</span>
+                <select
+                  value={props.capacityPolicy}
+                  onChange={(e) => props.setCapacityPolicy(e.target.value as 'block' | 'prune_oldest')}
+                >
+                  <option value="block">Block uploads (DVX_QUOTA_EXCEEDED)</option>
+                  <option value="prune_oldest">Auto-prune oldest assets</option>
+                </select>
+              </label>
+              <div className="field-grid-2">
+                <label className="field">
+                  <span>Monthly spend cap (USD)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step="0.5"
+                    value={props.monthlySpendCapUsd}
+                    onChange={(e) => props.setMonthlySpendCapUsd(Number(e.target.value))}
+                  />
+                  <small>Triggers DVX_SPEND_CAP_REACHED when exceeded.</small>
+                </label>
+                <label className="field">
+                  <span>Usage alert threshold (%)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    value={props.alertThresholdPct}
+                    onChange={(e) => props.setAlertThresholdPct(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+              <div className="field-grid-2">
+                <label className="field">
+                  <span>Monthly Class A write_ops allowance</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    value={props.monthlyWriteOpsLimit}
+                    onChange={(e) => props.setMonthlyWriteOpsLimit(Number(e.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  <span>Monthly Class B read_ops allowance</span>
+                  <input
+                    type="number"
+                    min={10000}
+                    value={props.monthlyReadOpsLimit}
+                    onChange={(e) => props.setMonthlyReadOpsLimit(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel settings-panel settings-wide">
+            <PanelHeading
+              icon={HardDrive}
+              eyebrow="Capacity policy"
+              title="Allocated storage quota"
+              action={<span className="setting-value">{storageGigabytes} GB</span>}
+            />
+            <div className="range-wrap">
+              <input
+                type="range"
+                min="1"
+                max="50"
+                value={storageGigabytes}
+                onChange={(event) => props.setStorageLimitBytes(Number(event.target.value) * 1024 ** 3)}
+              />
+              <div className="range-labels">
+                <span>1 GB</span>
+                <span>50 GB</span>
+              </div>
+            </div>
+            <div className="capacity-breakdown">
+              <div>
+                <span>Current usage</span>
+                <strong>{formatBytes(props.usedBytes)}</strong>
+              </div>
+              <div>
+                <span>Remaining</span>
+                <strong>{formatBytes(Math.max(props.storageLimitBytes - props.usedBytes, 0))}</strong>
+              </div>
+              <div>
+                <span>Limit</span>
+                <strong>{formatBytes(props.storageLimitBytes)}</strong>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {props.activeTab === 'webhooks' && (
+        <div className="settings-grid">
+          <section className="panel settings-panel settings-wide">
+            <PanelHeading icon={Bell} eyebrow="Event notifications" title="Webhook endpoint & subscriptions" />
+            <div className="form-stack">
+              <div className="field-grid-2">
+                <label className="field">
+                  <span>Webhook URL</span>
+                  <input
+                    type="url"
+                    placeholder="https://api.example.com/webhooks/denivapx"
+                    value={props.webhookUrl}
+                    onChange={(e) => props.setWebhookUrl(e.target.value)}
+                  />
+                  <small>Protected against private and loopback SSRF targets.</small>
+                </label>
+                <label className="field">
+                  <span>
+                    HMAC signing secret {props.hasWebhookSecret ? <em>(configured)</em> : null}
+                  </span>
+                  <input
+                    type="password"
+                    placeholder={props.hasWebhookSecret ? '••••••••' : 'Optional X-DVX-Signature secret'}
+                    value={props.webhookSecret}
+                    onChange={(e) => props.setWebhookSecret(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="field">
+                <span>Subscribed events</span>
+                <div className="checkbox-grid">
+                  {(
+                    [
+                      'image.uploaded',
+                      'image.deleted',
+                      'storage.threshold_reached',
+                      'workspace.updated',
+                    ] as WebhookEventType[]
+                  ).map((ev) => (
+                    <label key={ev} className="checkbox-item">
+                      <input
+                        type="checkbox"
+                        checked={props.webhookEvents.includes(ev)}
+                        onChange={() => toggleWebhookEvent(ev)}
+                      />
+                      <span>{ev}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel settings-panel settings-wide">
+            <PanelHeading icon={Activity} eyebrow="Delivery log" title="Recent webhook dispatches" />
+            {props.webhookDeliveries.length ? (
+              <div className="request-table">
+                <div className="audit-head">
+                  <span>Event</span>
+                  <span>Target</span>
+                  <span>Status</span>
+                  <span>When</span>
+                </div>
+                {props.webhookDeliveries.map((item) => (
+                  <div className="audit-row" key={item.id}>
+                    <code>{item.event}</code>
+                    <span>{item.target_url}</span>
+                    <span>
+                      {item.status}
+                      {item.status_code ? ` (${item.status_code})` : ''}
+                    </span>
+                    <span>{formatAgo(item.created_at)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-state" style={{ padding: 24 }}>
+                No webhook deliveries recorded yet.
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {props.activeTab === 'governance' && (
+        <div className="settings-grid">
+          <section className="panel settings-panel settings-wide">
+            <PanelHeading
+              icon={Building2}
+              eyebrow="Organization profile"
+              title="Workspace identity"
+              action={
+                <button className="button button-dark" disabled={props.saving} onClick={props.saveProfile}>
+                  {props.saving ? 'Saving…' : 'Update profile'}
+                </button>
+              }
+            />
+            <div className="form-stack">
+              <div className="field-grid-2">
+                <label className="field">
+                  <span>Organization name</span>
+                  <input value={props.profileName} onChange={(e) => props.setProfileName(e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>Workspace badge tint</span>
+                  <select value={props.profileColor} onChange={(e) => props.setProfileColor(e.target.value)}>
+                    <option value="#d8dedb">Sage Mist (#d8dedb)</option>
+                    <option value="#c4c8c9">Slate Gray (#c4c8c9)</option>
+                    <option value="#d5e2ea">Steel Blue (#d5e2ea)</option>
+                    <option value="#e6dfd3">Sandstone (#e6dfd3)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel settings-panel settings-wide">
+            <PanelHeading icon={History} eyebrow="Immutable governance" title="Workspace audit log" />
+            {props.auditLogs.length ? (
+              <div>
+                <div className="audit-head">
+                  <span>Actor</span>
+                  <span>Action</span>
+                  <span>Summary</span>
+                  <span>When</span>
+                </div>
+                {props.auditLogs.map((entry) => (
+                  <div className="audit-row" key={entry.id}>
+                    <span>
+                      <strong>{entry.actor_email}</strong> ({entry.actor_role})
+                    </span>
+                    <code>{entry.action}</code>
+                    <span>{entry.summary}</span>
+                    <span>{formatAgo(entry.created_at)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-state" style={{ padding: 24 }}>
+                No audit events recorded yet.
+              </div>
+            )}
+          </section>
+
+          <section className="panel danger-panel settings-wide">
+            <PanelHeading icon={AlertTriangle} eyebrow="Irreversible actions" title="Danger Zone" />
+            <div className="danger-zone-row">
+              <div className="danger-zone-copy">
+                <strong>Purge all workspace images</strong>
+                <span>
+                  Permanently remove every image and generated variant stored in {props.organization.name}. Type{' '}
+                  <code>PURGE</code> to confirm.
+                </span>
+              </div>
+              <div className="danger-zone-action">
+                <input
+                  placeholder="Type PURGE"
+                  value={props.purgeConfirmInput}
+                  onChange={(e) => props.setPurgeConfirmInput(e.target.value)}
+                />
+                <button
+                  className="button button-danger"
+                  disabled={props.saving || props.purgeConfirmInput !== 'PURGE'}
+                  onClick={props.purgeImages}
+                >
+                  Purge images
+                </button>
+              </div>
+            </div>
+            <div className="danger-zone-row">
+              <div className="danger-zone-copy">
+                <strong>Delete organization workspace</strong>
+                <span>
+                  Delete {props.organization.name}, revoke all API keys, and remove all assets. Type{' '}
+                  <code>{props.organization.name}</code> to confirm.
+                </span>
+              </div>
+              <div className="danger-zone-action">
+                <input
+                  placeholder={props.organization.name}
+                  value={props.deleteOrgConfirmInput}
+                  onChange={(e) => props.setDeleteOrgConfirmInput(e.target.value)}
+                />
+                <button
+                  className="button button-danger"
+                  disabled={props.saving || props.deleteOrgConfirmInput !== props.organization.name}
+                  onClick={props.deleteOrganization}
+                >
+                  Delete workspace
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+    </>
+  )
 }
 
 function UploadModal({
-  selectedFiles, uploadTitle, uploadDescription, maxUploadBytes, allowedExtensions, setUploadTitle, setUploadDescription, handleFiles, submitUpload, close, saving,
+  selectedFiles,
+  uploadTitle,
+  uploadDescription,
+  maxUploadBytes,
+  autoConvertFormat,
+  stripExif,
+  allowedExtensions,
+  setUploadTitle,
+  setUploadDescription,
+  handleFiles,
+  submitUpload,
+  close,
+  saving,
 }: {
   selectedFiles: File[]
   uploadTitle: string
   uploadDescription: string
   maxUploadBytes: number
+  autoConvertFormat: string
+  stripExif: boolean
   allowedExtensions: string[]
   setUploadTitle: (value: string) => void
   setUploadDescription: (value: string) => void
@@ -891,17 +2995,98 @@ function UploadModal({
   saving: boolean
 }) {
   const hasFiles = selectedFiles.length > 0
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !saving) close() }}><section className="upload-drawer" role="dialog" aria-modal="true" aria-labelledby="upload-title">
-    <div className="drawer-header"><div><div className="eyebrow">New assets</div><h2 id="upload-title">Upload images</h2></div><button className="icon-button" aria-label="Close upload dialog" onClick={close} disabled={saving}><X size={18} /></button></div>
-    <label className={`dropzone ${hasFiles ? 'has-file' : ''}`}><input type="file" multiple accept={allowedExtensions.map((extension) => `.${extension}`).join(',')} onChange={(event) => handleFiles(event.target.files ?? undefined)} /><div className="dropzone-icon"><Upload size={22} /></div><strong>{hasFiles ? `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} selected` : 'Choose image files'}</strong><span>{hasFiles ? selectedFiles.map((file) => file.name).join(', ') : `${allowedExtensions.map((extension) => extension.toUpperCase()).join(', ')} up to ${formatBytes(maxUploadBytes)} each`}</span><span className="dropzone-action">Browse files</span></label>
-    <div className="form-stack drawer-fields"><label className="field"><span>Title <em>optional · applied to all selected images</em></span><input value={uploadTitle} onChange={(event) => setUploadTitle(event.target.value)} placeholder="Image title" /></label><label className="field"><span>Description <em>optional · applied to all selected images</em></span><textarea value={uploadDescription} onChange={(event) => setUploadDescription(event.target.value)} rows={3} /></label></div>
-    <div className="drawer-response"><div className="response-icon"><Database size={16} /></div><div><strong>Saved by the Denivapx API</strong><span>Image metadata is stored in the workspace database.</span></div></div>
-    <div className="drawer-actions"><button className="button button-light" disabled={saving} onClick={close}>Cancel</button><button className="button button-dark" disabled={saving || !hasFiles} onClick={submitUpload}><Upload size={16} /> {saving ? 'Uploading…' : `Upload ${selectedFiles.length || ''} image${selectedFiles.length === 1 ? '' : 's'}`}</button></div>
-  </section></div>
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !saving) close()
+      }}
+    >
+      <section className="upload-drawer" role="dialog" aria-modal="true" aria-labelledby="upload-title">
+        <div className="drawer-header">
+          <div>
+            <div className="eyebrow">New assets</div>
+            <h2 id="upload-title">Upload images</h2>
+          </div>
+          <button className="icon-button" aria-label="Close upload dialog" onClick={close} disabled={saving}>
+            <X size={18} />
+          </button>
+        </div>
+        <label className={`dropzone ${hasFiles ? 'has-file' : ''}`}>
+          <input
+            type="file"
+            multiple
+            accept={allowedExtensions.map((extension) => `.${extension}`).join(',')}
+            onChange={(event) => handleFiles(event.target.files ?? undefined)}
+          />
+          <div className="dropzone-icon">
+            <Upload size={22} />
+          </div>
+          <strong>
+            {hasFiles
+              ? `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} selected`
+              : 'Choose image files'}
+          </strong>
+          <span>
+            {hasFiles
+              ? selectedFiles.map((file) => file.name).join(', ')
+              : `${allowedExtensions.map((extension) => extension.toUpperCase()).join(', ')} up to ${formatBytes(maxUploadBytes)} each`}
+          </span>
+          <span className="dropzone-action">Browse files</span>
+        </label>
+        <div className="form-stack drawer-fields">
+          <label className="field">
+            <span>
+              Title <em>optional · applied to all selected images</em>
+            </span>
+            <input
+              value={uploadTitle}
+              onChange={(event) => setUploadTitle(event.target.value)}
+              placeholder="Image title"
+            />
+          </label>
+          <label className="field">
+            <span>
+              Description <em>optional · applied to all selected images</em>
+            </span>
+            <textarea
+              value={uploadDescription}
+              onChange={(event) => setUploadDescription(event.target.value)}
+              rows={3}
+            />
+          </label>
+        </div>
+        <div className="drawer-response">
+          <div className="response-icon">
+            <Database size={16} />
+          </div>
+          <div>
+            <strong>Optimization pipeline active</strong>
+            <span>
+              Target format: {autoConvertFormat.toUpperCase()} · {stripExif ? 'EXIF stripped' : 'EXIF preserved'}
+            </span>
+          </div>
+        </div>
+        <div className="drawer-actions">
+          <button className="button button-light" disabled={saving} onClick={close}>
+            Cancel
+          </button>
+          <button className="button button-dark" disabled={saving || !hasFiles} onClick={submitUpload}>
+            <Upload size={16} /> {saving ? 'Optimizing…' : `Upload ${selectedFiles.length || ''} image${selectedFiles.length === 1 ? '' : 's'}`}
+          </button>
+        </div>
+      </section>
+    </div>
+  )
 }
 
 function OrganizationModal({
-  name, setName, close, submit, saving,
+  name,
+  setName,
+  close,
+  submit,
+  saving,
 }: {
   name: string
   setName: (value: string) => void
@@ -909,7 +3094,51 @@ function OrganizationModal({
   submit: (event: FormEvent<HTMLFormElement>) => void
   saving: boolean
 }) {
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close() }}><form className="small-modal" role="dialog" aria-modal="true" aria-labelledby="organization-title" onSubmit={submit}><div className="drawer-header"><div><div className="eyebrow">New organization</div><h2 id="organization-title">Create workspace</h2></div><button className="icon-button" type="button" aria-label="Close dialog" onClick={close}><X size={18} /></button></div><label className="field"><span>Organization name</span><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} placeholder="Company or team name" /></label><div className="drawer-actions"><button className="button button-light" type="button" onClick={close}>Cancel</button><button className="button button-dark" type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create organization'}</button></div></form></div>
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) close()
+      }}
+    >
+      <form
+        className="small-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="organization-title"
+        onSubmit={submit}
+      >
+        <div className="drawer-header">
+          <div>
+            <div className="eyebrow">New organization</div>
+            <h2 id="organization-title">Create workspace</h2>
+          </div>
+          <button className="icon-button" type="button" aria-label="Close dialog" onClick={close}>
+            <X size={18} />
+          </button>
+        </div>
+        <label className="field">
+          <span>Organization name</span>
+          <input
+            autoFocus
+            required
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="Company or team name"
+          />
+        </label>
+        <div className="drawer-actions">
+          <button className="button button-light" type="button" onClick={close}>
+            Cancel
+          </button>
+          <button className="button button-dark" type="submit" disabled={saving}>
+            {saving ? 'Creating…' : 'Create organization'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
 }
 
 export default App

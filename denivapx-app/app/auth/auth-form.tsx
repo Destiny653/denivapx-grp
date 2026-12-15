@@ -97,7 +97,7 @@ export default function AuthForm({ mode }: { mode: AuthMode }) {
             {isSignUp ? 'Already have an account?' : 'New to Denivapx?'}{' '}
             <Link href={isSignUp ? '/auth/sign-in' : '/auth/sign-up'}>{isSignUp ? 'Sign in' : 'Create an account'}</Link>
           </p>
-          <div className="auth-footnote"><ShieldCheck size={15} /><span>Your credentials are verified by the Denivapx API using Neon Auth.</span></div>
+          <div className="auth-footnote"><ShieldCheck size={15} /><span>Your credentials are verified and protected by the Denivapx authentication service.</span></div>
         </div>
       </main>
     </div>
