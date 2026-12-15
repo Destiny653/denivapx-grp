@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
-import { getAuthenticatedUser } from '../../../../lib/server-store'
+import { getAuthenticatedUser } from '@/lib/server-store'
 
 export async function GET(request: NextRequest) {
   const user = getAuthenticatedUser(request)

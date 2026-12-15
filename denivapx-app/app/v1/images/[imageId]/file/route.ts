@@ -9,7 +9,7 @@ import {
   requireApiKey,
   verifyDeliverySignature,
   type OrganizationRecord,
-} from '../../../../../lib/server-store'
+} from '@/lib/server-store'
 
 function resolveCorsAndOriginCheck(
   request: NextRequest,

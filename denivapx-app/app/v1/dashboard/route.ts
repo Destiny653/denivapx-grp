@@ -5,7 +5,7 @@ import {
   getAuthenticatedUser,
   getRequestOrigin,
   recordRequestEvent,
-} from '../../../lib/server-store'
+} from '@/lib/server-store'
 
 export async function GET(request: NextRequest) {
   const startedAt = performance.now()

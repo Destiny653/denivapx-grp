@@ -6,7 +6,7 @@ import {
   getStore,
   requireApiKey,
   signDeliveryParams,
-} from '../../../../../lib/server-store'
+} from '@/lib/server-store'
 
 export async function POST(
   request: NextRequest,

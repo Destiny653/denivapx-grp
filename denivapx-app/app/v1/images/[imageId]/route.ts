@@ -6,7 +6,7 @@ import {
   recordRequestEvent,
   requireApiKey,
   syncStorageTimeWeight,
-} from '../../../../lib/server-store'
+} from '@/lib/server-store'
 
 export async function DELETE(
   request: NextRequest,

@@ -7,7 +7,7 @@ import {
   getWorkspace,
   recordRequestEvent,
   verifySameOrigin,
-} from '../../../../lib/server-store'
+} from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
   const startedAt = performance.now()

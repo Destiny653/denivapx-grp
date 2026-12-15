@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
-import { recordRequestEvent, requireApiKey } from '../../../../lib/server-store'
+import { recordRequestEvent, requireApiKey } from '@/lib/server-store'
 
 export async function GET(request: NextRequest) {
   const startedAt = performance.now()

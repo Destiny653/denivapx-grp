@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { NextResponse, type NextRequest } from 'next/server'
 
-import { processImageUpload } from '../../../../lib/image-processor'
+import { processImageUpload } from '@/lib/image-processor'
 import {
   appendAuditLog,
   checkWriteBudgetAndQuota,
@@ -19,7 +19,7 @@ import {
   toImageResponse,
   validateUploadFile,
   verifySameOrigin,
-} from '../../../../lib/server-store'
+} from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
   const startedAt = performance.now()

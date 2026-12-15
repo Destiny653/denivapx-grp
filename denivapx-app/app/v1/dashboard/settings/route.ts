@@ -13,7 +13,7 @@ import {
   validateExternalHttpUrl,
   verifySameOrigin,
   type WebhookEventType,
-} from '../../../../lib/server-store'
+} from '@/lib/server-store'
 
 const VALID_FORMATS = new Set(['original', 'webp', 'avif', 'jpeg', 'png'])
 const VALID_WEBHOOK_EVENTS = new Set<WebhookEventType>([

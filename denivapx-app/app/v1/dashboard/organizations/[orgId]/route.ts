@@ -9,7 +9,7 @@ import {
   recordRequestEvent,
   slugify,
   verifySameOrigin,
-} from '../../../../../lib/server-store'
+} from '@/lib/server-store'
 
 export async function PATCH(
   request: NextRequest,

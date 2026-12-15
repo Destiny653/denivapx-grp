@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { NextResponse, type NextRequest } from 'next/server'
 
-import { getStore, setSessionCookie, verifyPassword } from '../../../../lib/server-store'
+import { getStore, setSessionCookie, verifyPassword } from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
   let body: { email?: unknown; password?: unknown }

@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
-import { clearSessionCookie, getStore, SESSION_COOKIE_NAME } from '../../../../lib/server-store'
+import { clearSessionCookie, getStore, SESSION_COOKIE_NAME } from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
   const sessionId = request.cookies.get(SESSION_COOKIE_NAME)?.value

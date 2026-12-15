@@ -5,7 +5,7 @@ import type { FormEvent } from 'react'
 import Link from 'next/link'
 import { AlertTriangle, ArrowUpRight, Building2, LockKeyhole, Mail, RefreshCw, ShieldCheck } from 'lucide-react'
 
-import { API_BASE_URL } from '../../lib/api'
+import { API_BASE_URL } from '@/lib/api'
 
 type AuthMode = 'sign-in' | 'sign-up'
 

@@ -32,7 +32,7 @@ import {
   X,
 } from 'lucide-react'
 
-import { API_BASE_URL } from '../lib/api'
+import { API_BASE_URL } from '@/lib/api'
 
 type View = 'overview' | 'images' | 'api-access' | 'settings' | 'organizations' | 'org-detail'
 type SettingsTab = 'optimization' | 'delivery' | 'storage' | 'webhooks' | 'governance'
