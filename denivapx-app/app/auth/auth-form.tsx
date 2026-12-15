@@ -1,0 +1,111 @@
+'use client'
+
+import { useState } from 'react'
+import type { FormEvent } from 'react'
+import Link from 'next/link'
+import { AlertTriangle, ArrowUpRight, Building2, LockKeyhole, Mail, RefreshCw, ShieldCheck } from 'lucide-react'
+
+import { API_BASE_URL } from '../../lib/api'
+
+type AuthMode = 'sign-in' | 'sign-up'
+
+export default function AuthForm({ mode }: { mode: AuthMode }) {
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [isSubmitting, setIsSubmitting] = useState(false)
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (isSubmitting) return
+
+    setIsSubmitting(true)
+    setError('')
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/v1/auth/${mode === 'sign-in' ? 'sign-in' : 'sign-up'}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(isSignUpPayload(mode, { name, email, password })),
+      })
+
+      if (!response.ok) {
+        const result = await response.json() as { detail?: string; message?: string }
+        setError(result.detail || result.message || (mode === 'sign-in' ? 'Unable to sign in.' : 'Unable to create your account.'))
+        setIsSubmitting(false)
+        return
+      }
+
+      if (mode === 'sign-up') {
+        window.location.assign('/auth/sign-in?created=1')
+      } else {
+        window.location.assign('/')
+      }
+    } catch (authError) {
+      setError(authError instanceof Error ? authError.message : 'Unable to contact the Denivapx API.')
+      setIsSubmitting(false)
+    }
+  }
+
+  const isSignUp = mode === 'sign-up'
+
+  return (
+    <div className="auth-shell">
+      <div className="auth-aside">
+        <div className="brand-lockup auth-brand">
+          <img className="brand-logo" src="/denivapx-logo.png" alt="Denivapx" />
+        </div>
+        <div className="auth-aside-copy">
+          <div className="eyebrow">Private image infrastructure</div>
+          <h1>Access the layer behind every image.</h1>
+          <p>Sign in securely to manage your Denivapx workspace and image delivery.</p>
+        </div>
+        <div className="auth-aside-foot"><span className="status-dot" /> Secure workspace <span>v0.1</span></div>
+      </div>
+      <main className="auth-main">
+        <div className="auth-card">
+          <div className="auth-card-header">
+            <div className="eyebrow">Secure organization access</div>
+            <h2>{isSignUp ? 'Create your workspace' : 'Sign in to denivapx'}</h2>
+            <p>{isSignUp ? 'Create an account to get your own organization workspace.' : 'Use your email and password to continue.'}</p>
+          </div>
+          <form className="auth-form" onSubmit={submit} aria-busy={isSubmitting}>
+            {isSignUp && (
+              <label className="field">
+                <span>Organization name</span>
+                <div className="input-with-icon"><Building2 size={15} /><input type="text" autoComplete="organization" value={name} onChange={(event) => setName(event.target.value)} placeholder="Your organization" required disabled={isSubmitting} /></div>
+              </label>
+            )}
+            <label className="field">
+              <span>Email address</span>
+              <div className="input-with-icon"><Mail size={15} /><input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@company.com" required disabled={isSubmitting} /></div>
+            </label>
+            <label className="field">
+              <span>Password</span>
+              <div className="input-with-icon"><LockKeyhole size={15} /><input type="password" autoComplete={isSignUp ? 'new-password' : 'current-password'} value={password} onChange={(event) => setPassword(event.target.value)} placeholder={isSignUp ? 'At least 8 characters' : 'Enter your password'} minLength={8} required disabled={isSubmitting} /></div>
+            </label>
+            {error && <div className="auth-error" role="alert"><AlertTriangle size={15} />{error}</div>}
+            <button className="button button-dark auth-submit" type="submit" disabled={isSubmitting}>
+              {isSubmitting
+                ? <><RefreshCw className="auth-spinner" size={15} /> {isSignUp ? 'Creating account...' : 'Signing in...'}</>
+                : <>{isSignUp ? 'Create account' : 'Continue to dashboard'} <ArrowUpRight size={15} /></>}
+            </button>
+          </form>
+          <p className="auth-switch">
+            {isSignUp ? 'Already have an account?' : 'New to Denivapx?'}{' '}
+            <Link href={isSignUp ? '/auth/sign-in' : '/auth/sign-up'}>{isSignUp ? 'Sign in' : 'Create an account'}</Link>
+          </p>
+          <div className="auth-footnote"><ShieldCheck size={15} /><span>Your credentials are verified by the Denivapx API using Neon Auth.</span></div>
+        </div>
+      </main>
+    </div>
+  )
+}
+
+function isSignUpPayload(mode: AuthMode, values: { name: string; email: string; password: string }) {
+  return mode === 'sign-up'
+    ? { name: values.name.trim(), email: values.email.trim(), password: values.password }
+    : { email: values.email.trim(), password: values.password }
+}
