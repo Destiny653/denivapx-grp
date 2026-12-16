@@ -1,20 +1,78 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowUpRight, Building2, LockKeyhole, Mail, RefreshCw, ShieldCheck } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Building2,
+  CheckCircle2,
+  LockKeyhole,
+  LogOut,
+  Mail,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react'
 
 import { API_BASE_URL } from '@/lib/api'
 
 type AuthMode = 'sign-in' | 'sign-up'
+
+type AuthNotice = {
+  kind: 'signed-out' | 'created'
+  title: string
+  message: string
+}
 
 export default function AuthForm({ mode }: { mode: AuthMode }) {
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState<AuthNotice | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (mode !== 'sign-in') return
+    const params = new URLSearchParams(window.location.search)
+    let storedMessage = ''
+    try {
+      storedMessage = window.sessionStorage.getItem('dvx_auth_notice') || ''
+      if (storedMessage) window.sessionStorage.removeItem('dvx_auth_notice')
+    } catch {
+      // Ignore storage errors
+    }
+
+    if (params.get('signed_out') === '1' || storedMessage) {
+      setNotice({
+        kind: 'signed-out',
+        title: 'Signed out safely',
+        message:
+          storedMessage ||
+          'You have been signed out of Denivapx. Your workspace session has been closed securely.',
+      })
+      if (params.has('signed_out')) {
+        params.delete('signed_out')
+        const nextUrl = params.toString()
+          ? `${window.location.pathname}?${params.toString()}`
+          : window.location.pathname
+        window.history.replaceState({}, '', nextUrl)
+      }
+    } else if (params.get('created') === '1') {
+      setNotice({
+        kind: 'created',
+        title: 'Workspace created',
+        message: 'Your Denivapx account is ready. Sign in below to access your dashboard.',
+      })
+      params.delete('created')
+      const nextUrl = params.toString()
+        ? `${window.location.pathname}?${params.toString()}`
+        : window.location.pathname
+      window.history.replaceState({}, '', nextUrl)
+    }
+  }, [mode])
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -76,6 +134,25 @@ export default function AuthForm({ mode }: { mode: AuthMode }) {
             <h2>{isSignUp ? 'Create your workspace' : 'Sign in to denivapx'}</h2>
             <p>{isSignUp ? 'Create an account to get your own organization workspace.' : 'Use your email and password to continue.'}</p>
           </div>
+          {notice && (
+            <div className={`auth-notice auth-notice-${notice.kind}`} role="status" aria-live="polite">
+              <div className="auth-notice-icon">
+                {notice.kind === 'signed-out' ? <LogOut size={15} /> : <CheckCircle2 size={15} />}
+              </div>
+              <div className="auth-notice-body">
+                <strong>{notice.title}</strong>
+                <span>{notice.message}</span>
+              </div>
+              <button
+                type="button"
+                className="auth-notice-dismiss"
+                aria-label="Dismiss notification"
+                onClick={() => setNotice(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
           <form className="auth-form" onSubmit={submit} aria-busy={isSubmitting}>
             {isSignUp && (
               <label className="field">

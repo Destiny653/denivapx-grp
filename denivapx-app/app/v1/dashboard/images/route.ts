@@ -75,7 +75,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ detail: validated.detail }, { status: validated.status })
     }
     const processed = await processImageUpload(validated.bytes, validated.filename, validated.contentType, {
-      auto_convert_format: org.auto_convert_format,
+      auto_convert_format: org.auto_convert_format || 'webp',
       compression_quality: org.compression_quality,
       lossless: org.lossless,
       max_width: org.max_width,

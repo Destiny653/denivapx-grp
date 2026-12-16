@@ -1,7 +1,18 @@
 export interface DenivapxOptions {
-  token: string;
+  /** Organization API key. Falls back to `process.env.DENIVAPX_TOKEN` when omitted. */
+  token?: string;
+  /** Denivapx API base URL. Falls back to `process.env.DENIVAPX_BASE_URL` when omitted. */
   baseUrl?: string;
   timeoutMs?: number;
+}
+
+export interface ImageVariant {
+  name: "thumb" | "medium" | "large" | string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  contentType: string;
+  url: string;
 }
 
 export interface Image {
@@ -11,6 +22,11 @@ export interface Image {
   description: string | null;
   contentType: string;
   sizeBytes: number;
+  originalSizeBytes?: number | null;
+  width?: number | null;
+  height?: number | null;
+  exifStripped?: boolean;
+  variants?: ImageVariant[];
   url: string;
   createdAt: string;
 }

@@ -8,7 +8,10 @@ export async function POST(request: NextRequest) {
     getStore().sessions.delete(sessionId)
     saveStoreState()
   }
-  const response = NextResponse.json({ ok: true })
+  const response = NextResponse.json({
+    ok: true,
+    message: 'You have been signed out of Denivapx. Your workspace session has been closed securely.',
+  })
   clearSessionCookie(request, response)
   return response
 }

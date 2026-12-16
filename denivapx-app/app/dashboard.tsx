@@ -398,35 +398,35 @@ function App({ user }: DashboardProps) {
     }
     if (result.settings) {
       const s = result.settings
-      setFilenameStrategy(s.filename_strategy)
-      setMaxUploadBytes(s.max_upload_bytes)
-      setStorageLimitBytes(s.storage_limit_bytes)
-      setMonthlyWriteOpsLimit(s.monthly_write_ops_limit)
-      setMonthlyReadOpsLimit(s.monthly_read_ops_limit)
-      setMonthlySpendCapUsd(s.monthly_spend_cap_usd)
-      setAllowedExtensions(s.allowed_extensions)
-      setAutoConvertFormat(s.auto_convert_format)
-      setCompressionQuality(s.compression_quality)
-      setLossless(s.lossless)
-      setMaxWidth(s.max_width)
-      setMaxHeight(s.max_height)
-      setStripExif(s.strip_exif)
-      setGenerateVariants(s.generate_variants)
+      setFilenameStrategy(s.filename_strategy ?? 'title')
+      setMaxUploadBytes(typeof s.max_upload_bytes === 'number' ? s.max_upload_bytes : 10 * 1024 * 1024)
+      setStorageLimitBytes(typeof s.storage_limit_bytes === 'number' ? s.storage_limit_bytes : 5 * 1024 ** 3)
+      setMonthlyWriteOpsLimit(typeof s.monthly_write_ops_limit === 'number' ? s.monthly_write_ops_limit : 1_000_000)
+      setMonthlyReadOpsLimit(typeof s.monthly_read_ops_limit === 'number' ? s.monthly_read_ops_limit : 10_000_000)
+      setMonthlySpendCapUsd(typeof s.monthly_spend_cap_usd === 'number' ? s.monthly_spend_cap_usd : 25)
+      setAllowedExtensions(Array.isArray(s.allowed_extensions) && s.allowed_extensions.length > 0 ? s.allowed_extensions : ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif'])
+      setAutoConvertFormat(s.auto_convert_format ?? 'webp')
+      setCompressionQuality(typeof s.compression_quality === 'number' ? s.compression_quality : 82)
+      setLossless(typeof s.lossless === 'boolean' ? s.lossless : false)
+      setMaxWidth(typeof s.max_width === 'number' ? s.max_width : 4000)
+      setMaxHeight(typeof s.max_height === 'number' ? s.max_height : 4000)
+      setStripExif(typeof s.strip_exif === 'boolean' ? s.strip_exif : true)
+      setGenerateVariants(typeof s.generate_variants === 'boolean' ? s.generate_variants : true)
       setCustomDomain(s.custom_domain ?? '')
       setAllowedOriginsText((s.allowed_origins ?? []).join('\n'))
-      setEnforceOriginAllowlist(s.enforce_origin_allowlist)
-      setRequireSignedUrls(s.require_signed_urls)
-      setUrlTtlSeconds(s.url_ttl_seconds)
-      setCacheControlTtlSeconds(s.cache_control_ttl_seconds)
-      setStorageDriver(s.storage_driver)
+      setEnforceOriginAllowlist(typeof s.enforce_origin_allowlist === 'boolean' ? s.enforce_origin_allowlist : false)
+      setRequireSignedUrls(typeof s.require_signed_urls === 'boolean' ? s.require_signed_urls : false)
+      setUrlTtlSeconds(typeof s.url_ttl_seconds === 'number' ? s.url_ttl_seconds : 3600)
+      setCacheControlTtlSeconds(typeof s.cache_control_ttl_seconds === 'number' ? s.cache_control_ttl_seconds : 31_536_000)
+      setStorageDriver(s.storage_driver ?? 'DVX_OBJECT_STORE')
       setObjectStoreEndpoint(s.object_store_endpoint ?? '')
       setObjectStoreBucket(s.object_store_bucket ?? '')
       setObjectStoreRegion(s.object_store_region ?? '')
       setObjectStoreAccessKey('')
       setObjectStoreSecretKey('')
       setRetentionDays(s.retention_days ? String(s.retention_days) : '')
-      setCapacityPolicy(s.capacity_policy)
-      setAlertThresholdPct(s.alert_threshold_pct)
+      setCapacityPolicy(s.capacity_policy ?? 'block')
+      setAlertThresholdPct(typeof s.alert_threshold_pct === 'number' ? s.alert_threshold_pct : 80)
       setWebhookUrl(s.webhook_url ?? '')
       setWebhookSecret('')
       setWebhookEvents(s.webhook_events ?? [])
@@ -578,8 +578,22 @@ function App({ user }: DashboardProps) {
 
   const logout = async () => {
     try {
-      await apiRequest('/auth/sign-out', { method: 'POST' })
-      window.location.assign('/auth/sign-in')
+      const result = await apiRequest<{ ok?: boolean; message?: string }>('/auth/sign-out', { method: 'POST' })
+      const userLabel = dashboard?.user?.name || dashboard?.user?.email
+      const customMessage =
+        result?.message ||
+        (userLabel
+          ? `Signed out of ${userLabel}'s Denivapx workspace. Your session has been closed securely.`
+          : 'You have been signed out of Denivapx. Your workspace session has been closed securely.')
+      try {
+        window.sessionStorage.setItem('dvx_auth_notice', customMessage)
+      } catch {
+        // Ignore storage errors
+      }
+      setToast(customMessage)
+      window.setTimeout(() => {
+        window.location.assign('/auth/sign-in?signed_out=1')
+      }, 650)
     } catch (signOutError) {
       setToast(signOutError instanceof Error ? signOutError.message : 'Unable to sign out.')
     }
@@ -626,22 +640,63 @@ function App({ user }: DashboardProps) {
     }
   }
 
+  const convertFileToWebpIfDefault = async (file: File): Promise<File> => {
+    const effectiveFormat = autoConvertFormat || 'webp'
+    if (effectiveFormat !== 'webp') return file
+    const lowerName = file.name.toLowerCase()
+    if (file.type === 'image/webp' && lowerName.endsWith('.webp')) return file
+    if (file.type === 'image/gif' || lowerName.endsWith('.gif')) return file
+
+    try {
+      const bitmap = await createImageBitmap(file)
+      const scale = Math.min(
+        1,
+        maxWidth > 0 ? maxWidth / bitmap.width : 1,
+        maxHeight > 0 ? maxHeight / bitmap.height : 1,
+      )
+      const targetW = Math.max(1, Math.round(bitmap.width * scale))
+      const targetH = Math.max(1, Math.round(bitmap.height * scale))
+      const canvas = document.createElement('canvas')
+      canvas.width = targetW
+      canvas.height = targetH
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        bitmap.close()
+        return file
+      }
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH)
+      bitmap.close()
+      const webpBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/webp', lossless ? 1 : Math.min(1, Math.max(0.1, compressionQuality / 100))),
+      )
+      if (!webpBlob || webpBlob.type !== 'image/webp') return file
+      const dot = file.name.lastIndexOf('.')
+      const stem = dot > 0 ? file.name.slice(0, dot) : file.name
+      return new File([webpBlob], `${stem}.webp`, { type: 'image/webp', lastModified: Date.now() })
+    } catch {
+      return file
+    }
+  }
+
   const submitUpload = async () => {
     if (!activeOrganization || selectedFiles.length === 0) {
       setToast('Select at least one image to upload.')
       return
     }
-    const formData = new FormData()
-    selectedFiles.forEach((file) => formData.append('files', file))
-    formData.append('organization_id', activeOrganization.id)
-    if (uploadTitle) formData.append('title', uploadTitle)
-    if (uploadDescription) formData.append('description', uploadDescription)
     setSaving(true)
     try {
+      const preparedFiles = await Promise.all(selectedFiles.map((file) => convertFileToWebpIfDefault(file)))
+      const formData = new FormData()
+      preparedFiles.forEach((file) => formData.append('files', file))
+      formData.append('organization_id', activeOrganization.id)
+      if (uploadTitle) formData.append('title', uploadTitle)
+      if (uploadDescription) formData.append('description', uploadDescription)
+
       await apiRequest<ImageRecord[]>('/dashboard/images', { method: 'POST', body: formData })
       setUploadOpen(false)
+      const savedFormat = (autoConvertFormat || 'webp').toUpperCase()
       setToast(
-        `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} optimized and stored (${autoConvertFormat}).`,
+        `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} converted & saved as .${savedFormat.toLowerCase()}.`,
       )
       await loadDashboard(activeOrganization.id)
     } catch (uploadError) {
@@ -742,34 +797,34 @@ function App({ user }: DashboardProps) {
       .join('\n')
     const savedOrigins = (s.allowed_origins ?? []).join('\n')
     return (
-      filenameStrategy !== s.filename_strategy ||
-      maxUploadBytes !== s.max_upload_bytes ||
-      storageLimitBytes !== s.storage_limit_bytes ||
-      monthlyWriteOpsLimit !== s.monthly_write_ops_limit ||
-      monthlyReadOpsLimit !== s.monthly_read_ops_limit ||
-      monthlySpendCapUsd !== s.monthly_spend_cap_usd ||
-      autoConvertFormat !== s.auto_convert_format ||
-      compressionQuality !== s.compression_quality ||
-      lossless !== s.lossless ||
-      maxWidth !== s.max_width ||
-      maxHeight !== s.max_height ||
-      stripExif !== s.strip_exif ||
-      generateVariants !== s.generate_variants ||
+      filenameStrategy !== (s.filename_strategy ?? 'title') ||
+      maxUploadBytes !== (typeof s.max_upload_bytes === 'number' ? s.max_upload_bytes : 10 * 1024 * 1024) ||
+      storageLimitBytes !== (typeof s.storage_limit_bytes === 'number' ? s.storage_limit_bytes : 5 * 1024 ** 3) ||
+      monthlyWriteOpsLimit !== (typeof s.monthly_write_ops_limit === 'number' ? s.monthly_write_ops_limit : 1_000_000) ||
+      monthlyReadOpsLimit !== (typeof s.monthly_read_ops_limit === 'number' ? s.monthly_read_ops_limit : 10_000_000) ||
+      monthlySpendCapUsd !== (typeof s.monthly_spend_cap_usd === 'number' ? s.monthly_spend_cap_usd : 25) ||
+      autoConvertFormat !== (s.auto_convert_format ?? 'webp') ||
+      compressionQuality !== (typeof s.compression_quality === 'number' ? s.compression_quality : 82) ||
+      lossless !== (typeof s.lossless === 'boolean' ? s.lossless : false) ||
+      maxWidth !== (typeof s.max_width === 'number' ? s.max_width : 4000) ||
+      maxHeight !== (typeof s.max_height === 'number' ? s.max_height : 4000) ||
+      stripExif !== (typeof s.strip_exif === 'boolean' ? s.strip_exif : true) ||
+      generateVariants !== (typeof s.generate_variants === 'boolean' ? s.generate_variants : true) ||
       customDomain.trim() !== (s.custom_domain ?? '') ||
       currentOrigins !== savedOrigins ||
-      enforceOriginAllowlist !== s.enforce_origin_allowlist ||
-      requireSignedUrls !== s.require_signed_urls ||
-      urlTtlSeconds !== s.url_ttl_seconds ||
-      cacheControlTtlSeconds !== s.cache_control_ttl_seconds ||
-      storageDriver !== s.storage_driver ||
+      enforceOriginAllowlist !== (typeof s.enforce_origin_allowlist === 'boolean' ? s.enforce_origin_allowlist : false) ||
+      requireSignedUrls !== (typeof s.require_signed_urls === 'boolean' ? s.require_signed_urls : false) ||
+      urlTtlSeconds !== (typeof s.url_ttl_seconds === 'number' ? s.url_ttl_seconds : 3600) ||
+      cacheControlTtlSeconds !== (typeof s.cache_control_ttl_seconds === 'number' ? s.cache_control_ttl_seconds : 31_536_000) ||
+      storageDriver !== (s.storage_driver ?? 'DVX_OBJECT_STORE') ||
       objectStoreEndpoint.trim() !== (s.object_store_endpoint ?? '') ||
       objectStoreBucket.trim() !== (s.object_store_bucket ?? '') ||
       objectStoreRegion.trim() !== (s.object_store_region ?? '') ||
       Boolean(objectStoreAccessKey.trim()) ||
       Boolean(objectStoreSecretKey.trim()) ||
-      (retentionDays ? Number(retentionDays) : null) !== s.retention_days ||
-      capacityPolicy !== s.capacity_policy ||
-      alertThresholdPct !== s.alert_threshold_pct ||
+      (retentionDays ? Number(retentionDays) : null) !== (s.retention_days ?? null) ||
+      capacityPolicy !== (s.capacity_policy ?? 'block') ||
+      alertThresholdPct !== (typeof s.alert_threshold_pct === 'number' ? s.alert_threshold_pct : 80) ||
       webhookUrl.trim() !== (s.webhook_url ?? '') ||
       Boolean(webhookSecret.trim()) ||
       JSON.stringify([...webhookEvents].sort()) !== JSON.stringify([...(s.webhook_events ?? [])].sort())
@@ -872,7 +927,9 @@ function App({ user }: DashboardProps) {
         body: JSON.stringify(payload),
       })
       await loadDashboard(activeOrganization.id)
-      setToast('Workspace control plane settings saved.')
+      setToast(
+        `Settings saved · EXIF strip: ${stripExif ? 'On' : 'Off'} · Variants: ${generateVariants ? 'On' : 'Off'}.`,
+      )
     } catch (saveError) {
       setToast(saveError instanceof Error ? saveError.message : 'Unable to save settings.')
     } finally {
@@ -1132,6 +1189,9 @@ function App({ user }: DashboardProps) {
               copyText={copyText}
               requests={dashboard.recent_requests}
               clearOneTimeKey={() => setOneTimeKey('')}
+              autoConvertFormat={dashboard.settings?.auto_convert_format ?? autoConvertFormat ?? 'webp'}
+              customDomain={dashboard.settings?.custom_domain ?? (customDomain || null)}
+              cdnCacheMode={dashboard.settings?.cdn_cache_mode ?? 'origin_direct'}
             />
           )}
           {activeView === 'settings' && activeOrganization && (
@@ -2466,6 +2526,9 @@ function ApiAccessPage({
   copyText,
   requests,
   clearOneTimeKey,
+  autoConvertFormat,
+  customDomain,
+  cdnCacheMode,
 }: {
   organization: Organization | null
   apiKeys: ApiKey[]
@@ -2479,19 +2542,115 @@ function ApiAccessPage({
   copyText: (value: string, message: string) => void
   requests: RequestRecord[]
   clearOneTimeKey: () => void
+  autoConvertFormat: string
+  customDomain: string | null
+  cdnCacheMode: 'cloudflare_custom_domain' | 'r2_dev_unoptimized' | 'origin_direct'
 }) {
+  const [pkgManager, setPkgManager] = useState<'npm' | 'pnpm' | 'yarn' | 'bun' | 'pip'>('npm')
+  const [codeTab, setCodeTab] = useState<'node' | 'nextjs' | 'python' | 'curl'>('node')
+  const [embedActiveKey, setEmbedActiveKey] = useState(false)
+
+  const resolvedApiBase = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'https://api.denivapx.com')
+  const activeKeyCount = apiKeys.filter((k) => !k.revoked).length
+  const tokenPlaceholder = embedActiveKey && oneTimeKey ? oneTimeKey : 'dvx_live_your_api_key_here'
+  const effectiveFormat = (autoConvertFormat || 'webp').toLowerCase()
+
+  const installCommand = {
+    npm: 'npm install denivapx',
+    pnpm: 'pnpm add denivapx',
+    yarn: 'yarn add denivapx',
+    bun: 'bun add denivapx',
+    pip: 'pip install denivapx',
+  }[pkgManager]
+
+  const envSnippet = [
+    `# Denivapx workspace: ${organization?.name ?? 'Default'}`,
+    `DENIVAPX_BASE_URL=${resolvedApiBase}`,
+    `DENIVAPX_TOKEN=${tokenPlaceholder}`,
+  ].join('\n')
+
+  const codeSnippets: Record<'node' | 'nextjs' | 'python' | 'curl', { label: string; code: string }> = {
+    node: {
+      label: 'Node.js / TypeScript (denivapx)',
+      code: `import { Denivapx } from "denivapx";
+import { readFile } from "node:fs/promises";
+
+// Reads DENIVAPX_TOKEN and DENIVAPX_BASE_URL automatically from .env
+const denivapx = new Denivapx();
+
+// Upload any PNG/JPEG — automatically saved as .${effectiveFormat} with immutable CDN caching
+const image = await denivapx.images.upload({
+  file: await readFile("./hero.png"),
+  filename: "hero.png",
+  contentType: "image/png",
+  title: "Hero banner",
+});
+
+console.log(image.filename); // "hero.${effectiveFormat}"
+console.log(image.url);      // Cached delivery URL`,
+    },
+    nextjs: {
+      label: 'Next.js App Router (app/api/upload/route.ts)',
+      code: `import { NextResponse } from "next/server";
+import { Denivapx } from "denivapx";
+
+const denivapx = Denivapx.fromEnv();
+
+export async function POST(req: Request) {
+  const form = await req.formData();
+  const file = form.get("file") as File;
+  if (!file) return NextResponse.json({ error: "Missing file" }, { status: 400 });
+
+  const uploaded = await denivapx.images.upload({
+    file,
+    filename: file.name,
+    contentType: file.type,
+  });
+
+  return NextResponse.json({ id: uploaded.id, url: uploaded.url, variants: uploaded.variants });
+}`,
+    },
+    python: {
+      label: 'Python SDK (denivapx)',
+      code: `from pathlib import Path
+from denivapx import Denivapx
+
+client = Denivapx(
+    base_url="${resolvedApiBase}",
+    token="${tokenPlaceholder}",
+)
+
+image = client.images.upload(
+    Path("./hero.png").read_bytes(),
+    filename="hero.png",
+    content_type="image/png",
+    title="Hero banner",
+)
+
+print(image.filename, image.url)  # Saved as .${effectiveFormat}`,
+    },
+    curl: {
+      label: 'REST API (cURL)',
+      code: `curl -X POST "${resolvedApiBase}/v1/images" \\
+  -H "Authorization: Bearer ${embedActiveKey && oneTimeKey ? oneTimeKey : '$DENIVAPX_TOKEN'}" \\
+  -F "file=@./hero.png" \\
+  -F "title=Hero banner"`,
+    },
+  }
+
   return (
     <>
       <PageIntro
         eyebrow="Live developer access"
-        title="Organization API keys"
-        description="Create and revoke keys persisted by the server. Secret values are only returned once."
+        title="API keys & easy SDK integration"
+        description="Connect your app in 60 seconds with the denivapx npm package — just as simple as Cloudflare R2 access setup."
         actions={
-          <button className="button button-dark" disabled={!organization} onClick={createApiKey}>
+          <button className="button button-accent" disabled={!organization} onClick={createApiKey}>
             <Plus size={16} /> Create API key
           </button>
         }
       />
+
       {oneTimeKey && (
         <OneTimeKey
           token={oneTimeKey}
@@ -2501,6 +2660,245 @@ function ApiAccessPage({
           clear={clearOneTimeKey}
         />
       )}
+
+      {/* R2-Style Access Clarity & Connection Details */}
+      <section className="panel clarity-panel">
+        <PanelHeading
+          icon={Globe}
+          eyebrow="Access clarity"
+          title="Workspace connection details"
+          action={
+            <button
+              type="button"
+              className="button button-light"
+              onClick={() => void copyText(envSnippet, '.env snippet copied to clipboard.')}
+            >
+              <Copy size={13} /> Copy .env
+            </button>
+          }
+        />
+
+        <div className="readiness-strip">
+          <div className="readiness-item ready">
+            <CheckCircle2 size={14} />
+            <span>1. Workspace ready ({organization?.slug ?? 'default'})</span>
+          </div>
+          <div className={`readiness-item ${activeKeyCount > 0 ? 'ready' : 'pending'}`}>
+            {activeKeyCount > 0 ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+            <span>
+              2. {activeKeyCount > 0 ? `${activeKeyCount} active API key${activeKeyCount === 1 ? '' : 's'}` : 'No active API key yet'}
+            </span>
+            {activeKeyCount === 0 && organization && (
+              <button type="button" className="readiness-cta" onClick={createApiKey}>
+                Generate key
+              </button>
+            )}
+          </div>
+          <div className="readiness-item ready">
+            <CheckCircle2 size={14} />
+            <span>3. Default save format: .{effectiveFormat} · 1yr immutable cache</span>
+          </div>
+        </div>
+
+        <div className="integration-clarity-grid">
+          <div className="clarity-tile">
+            <span className="clarity-label">API Endpoint (DENIVAPX_BASE_URL)</span>
+            <div className="clarity-value-row">
+              <code>{resolvedApiBase}</code>
+              <button
+                type="button"
+                className="code-copy"
+                aria-label="Copy API endpoint"
+                onClick={() => void copyText(resolvedApiBase, 'API endpoint copied.')}
+              >
+                <Copy size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="clarity-tile">
+            <span className="clarity-label">npm SDK Package</span>
+            <div className="clarity-value-row">
+              <code>npm install denivapx</code>
+              <button
+                type="button"
+                className="code-copy"
+                aria-label="Copy npm install command"
+                onClick={() => void copyText('npm install denivapx', 'npm install command copied.')}
+              >
+                <Copy size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="clarity-tile">
+            <span className="clarity-label">Organization ID</span>
+            <div className="clarity-value-row">
+              <code>{organization?.id ?? 'Select workspace'}</code>
+              {organization && (
+                <button
+                  type="button"
+                  className="code-copy"
+                  aria-label="Copy organization ID"
+                  onClick={() => void copyText(organization.id, 'Organization ID copied.')}
+                >
+                  <Copy size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="clarity-tile">
+            <span className="clarity-label">Delivery & Save Format</span>
+            <div className="clarity-value-row">
+              <code>
+                .{effectiveFormat} · {customDomain ? customDomain.replace(/^https?:\/\//, '') : cdnCacheMode === 'cloudflare_custom_domain' ? 'Cloudflare CDN' : 'Origin Direct'}
+              </code>
+              {customDomain && (
+                <button
+                  type="button"
+                  className="code-copy"
+                  aria-label="Copy delivery domain"
+                  onClick={() => void copyText(customDomain, 'Delivery URL copied.')}
+                >
+                  <Copy size={13} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* R2-Style 3-Step Quickstart */}
+      <section className="panel sdk-panel">
+        <PanelHeading
+          icon={Code2}
+          eyebrow="3-step quickstart"
+          title="Integrate with the denivapx npm package"
+          action={
+            <span className="secure-label">
+              <ShieldCheck size={13} /> Auto-saves as .{effectiveFormat}
+            </span>
+          }
+        />
+
+        <div className="quickstart-grid">
+          <div className="quickstart-step">
+            <div className="quickstart-step-head">
+              <span className="step-num">01</span>
+              <div>
+                <strong>Install the SDK</strong>
+                <span>Zero native dependencies — uses standard fetch, FormData, and Blob.</span>
+              </div>
+              <div className="snippet-tabs">
+                {(['npm', 'pnpm', 'yarn', 'bun', 'pip'] as const).map((pm) => (
+                  <button
+                    key={pm}
+                    type="button"
+                    className={`snippet-tab ${pkgManager === pm ? 'active' : ''}`}
+                    onClick={() => setPkgManager(pm)}
+                  >
+                    {pm}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="code-snippet">
+              <div className="code-topline">
+                <span>Terminal ({pkgManager})</span>
+                <button
+                  type="button"
+                  className="code-copy"
+                  onClick={() => void copyText(installCommand, `Copied "${installCommand}".`)}
+                >
+                  <Copy size={13} />
+                </button>
+              </div>
+              <pre>
+                <code>{installCommand}</code>
+              </pre>
+            </div>
+          </div>
+
+          <div className="quickstart-step">
+            <div className="quickstart-step-head">
+              <span className="step-num">02</span>
+              <div>
+                <strong>Drop into your .env.local</strong>
+                <span>Keep DENIVAPX_TOKEN server-side. new Denivapx() reads both variables automatically.</span>
+              </div>
+              {oneTimeKey && (
+                <label className="env-key-toggle">
+                  <input
+                    type="checkbox"
+                    checked={embedActiveKey}
+                    onChange={(e) => setEmbedActiveKey(e.target.checked)}
+                  />
+                  <span>Insert new key</span>
+                </label>
+              )}
+            </div>
+            <div className="code-snippet">
+              <div className="code-topline">
+                <span>.env.local</span>
+                <button
+                  type="button"
+                  className="code-copy"
+                  onClick={() => void copyText(envSnippet, '.env.local variables copied.')}
+                >
+                  <Copy size={13} />
+                </button>
+              </div>
+              <pre>
+                <code>{envSnippet}</code>
+              </pre>
+            </div>
+          </div>
+
+          <div className="quickstart-step">
+            <div className="quickstart-step-head">
+              <span className="step-num">03</span>
+              <div>
+                <strong>Upload & deliver in 5 lines</strong>
+                <span>Every uploaded PNG or JPEG is converted to .{effectiveFormat} by default and cached at the edge.</span>
+              </div>
+              <div className="snippet-tabs">
+                {(['node', 'nextjs', 'python', 'curl'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    className={`snippet-tab ${codeTab === tab ? 'active' : ''}`}
+                    onClick={() => setCodeTab(tab)}
+                  >
+                    {tab === 'node' ? 'Node / TS' : tab === 'nextjs' ? 'Next.js' : tab === 'python' ? 'Python' : 'cURL'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="code-snippet">
+              <div className="code-topline">
+                <span>{codeSnippets[codeTab].label}</span>
+                <button
+                  type="button"
+                  className="code-copy"
+                  onClick={() => void copyText(codeSnippets[codeTab].code, 'Integration snippet copied.')}
+                >
+                  <Copy size={13} />
+                </button>
+              </div>
+              <pre>
+                <code>{codeSnippets[codeTab].code}</code>
+              </pre>
+            </div>
+          </div>
+        </div>
+
+        <p className="security-note">
+          <ShieldCheck size={15} />
+          <span>SDK access uses scoped organization bearer keys. Dashboard sessions are verified separately by the Denivapx control plane.</span>
+        </p>
+      </section>
+
       <section className="panel token-panel">
         <PanelHeading
           icon={KeyRound}
@@ -2525,32 +2923,6 @@ function ApiAccessPage({
           />
         ))}
         {!apiKeys.length && <div className="empty-state">No API keys created yet.</div>}
-      </section>
-      <section className="panel sdk-panel">
-        <PanelHeading icon={Code2} eyebrow="Integration" title="Use a generated key" />
-        <div className="code-snippet">
-          <div className="code-topline">
-            <span>cURL</span>
-            <button
-              className="code-copy"
-              onClick={() =>
-                void copyText(
-                  `curl -X POST ${API_BASE_URL}/v1/images -H "Authorization: Bearer $DENIVAPX_TOKEN" -F "file=@./image.jpg"`,
-                  'Example copied.',
-                )
-              }
-            >
-              <Copy size={13} />
-            </button>
-          </div>
-          <pre>
-            <code>{`curl -X POST ${API_BASE_URL}/v1/images \\\n  -H "Authorization: Bearer $DENIVAPX_TOKEN" \\\n  -F "file=@./image.jpg"`}</code>
-          </pre>
-        </div>
-        <p className="security-note">
-          <ShieldCheck size={15} />
-          <span>SDK access uses organization keys. Dashboard sessions are verified separately by the Denivapx control plane.</span>
-        </p>
       </section>
       <section className="panel request-panel">
         <PanelHeading icon={Activity} eyebrow="Recent API usage" title="Request activity" />
@@ -2810,19 +3182,20 @@ function SettingsPage(props: {
             <PanelHeading icon={Sliders} eyebrow="Ingestion pipeline" title="Format & compression" />
             <div className="form-stack">
               <label className="field">
-                <span>Automatic format conversion</span>
+                <span>Default saved file format</span>
                 <select
                   value={props.autoConvertFormat}
                   onChange={(e) =>
                     props.setAutoConvertFormat(e.target.value as 'original' | 'webp' | 'avif' | 'jpeg' | 'png')
                   }
                 >
-                  <option value="webp">WebP (recommended balance)</option>
-                  <option value="avif">AVIF (maximum compression)</option>
-                  <option value="jpeg">JPEG (universal compatibility)</option>
-                  <option value="png">PNG (lossless graphics)</option>
+                  <option value="webp">WebP (.webp — default for all new uploads)</option>
+                  <option value="avif">AVIF (.avif — maximum compression)</option>
+                  <option value="jpeg">JPEG (.jpg — universal compatibility)</option>
+                  <option value="png">PNG (.png — lossless graphics)</option>
                   <option value="original">Keep original format</option>
                 </select>
+                <small>All newly uploaded PNG, JPEG, and other images automatically convert and save as .webp by default.</small>
               </label>
               <label className="field">
                 <span>

@@ -29,8 +29,9 @@ export async function POST(request: NextRequest) {
   }
 
   let organizationId: string | null = null
+  let body: Record<string, unknown> = {}
   try {
-    const body = (await request.json()) as { organization_id?: unknown }
+    body = (await request.json()) as Record<string, unknown>
     if (typeof body.organization_id === 'string' && body.organization_id) {
       organizationId = body.organization_id
     }
@@ -47,6 +48,28 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ detail: 'Select an organization first' }, { status: 400 })
   }
 
+  const validFormats = new Set(['original', 'webp', 'avif', 'jpeg', 'png'])
+  const effectiveFormat =
+    typeof body.auto_convert_format === 'string' && validFormats.has(body.auto_convert_format)
+      ? (body.auto_convert_format as typeof org.auto_convert_format)
+      : org.auto_convert_format
+  const effectiveQuality =
+    typeof body.compression_quality === 'number' && Number.isFinite(body.compression_quality)
+      ? Math.min(100, Math.max(1, Math.round(body.compression_quality)))
+      : org.compression_quality
+  const effectiveLossless = typeof body.lossless === 'boolean' ? body.lossless : org.lossless
+  const effectiveMaxWidth =
+    typeof body.max_width === 'number' && Number.isFinite(body.max_width)
+      ? Math.min(8192, Math.max(64, Math.round(body.max_width)))
+      : org.max_width
+  const effectiveMaxHeight =
+    typeof body.max_height === 'number' && Number.isFinite(body.max_height)
+      ? Math.min(8192, Math.max(64, Math.round(body.max_height)))
+      : org.max_height
+  const effectiveStripExif = typeof body.strip_exif === 'boolean' ? body.strip_exif : org.strip_exif
+  const effectiveGenerateVariants =
+    typeof body.generate_variants === 'boolean' ? body.generate_variants : org.generate_variants
+
   const store = getStore()
   const targets = Array.from(store.images.values()).filter((img) => img.organization_id === org.id)
   syncStorageTimeWeight(org.id)
@@ -60,13 +83,13 @@ export async function POST(request: NextRequest) {
     const sourceContentType = img.original_content_type || img.content_type
 
     const processed = await processImageUpload(sourceBytes, sourceFilename, sourceContentType, {
-      auto_convert_format: org.auto_convert_format,
-      compression_quality: org.compression_quality,
-      lossless: org.lossless,
-      max_width: org.max_width,
-      max_height: org.max_height,
-      strip_exif: org.strip_exif,
-      generate_variants: org.generate_variants,
+      auto_convert_format: effectiveFormat,
+      compression_quality: effectiveQuality,
+      lossless: effectiveLossless,
+      max_width: effectiveMaxWidth,
+      max_height: effectiveMaxHeight,
+      strip_exif: effectiveStripExif,
+      generate_variants: effectiveGenerateVariants,
     })
 
     const extDot = processed.filename.lastIndexOf('.')

@@ -13,6 +13,9 @@ import {
   ONE_YEAR_SECONDS,
   resolveImageDeliveryUrl,
 } from '../lib/image-delivery'
+import sharp from 'sharp'
+
+import { processImageUpload } from '../lib/image-processor'
 import {
   defaultWorkspacePolicy,
   type OrganizationRecord,
@@ -471,3 +474,84 @@ test('11. Concurrent requests for an uncached image coalesce into a single R2 GE
   assert.equal(stats.coalesced_requests, 19)
   assert.equal(stats.total_image_requests, 20)
 })
+
+test('12. Strip EXIF & GPS metadata and Generate responsive variants toggles are functional', async () => {
+  // Create a real 1800x900 JPEG containing camera EXIF metadata
+  const sourceWithExif = await sharp({
+    create: { width: 1800, height: 900, channels: 3, background: { r: 255, g: 111, b: 26 } },
+  })
+    .withMetadata({
+      exif: {
+        IFD0: { Make: 'DenivapxCam', Model: 'Pro-X1', Copyright: 'Private GPS Test' },
+      },
+    })
+    .jpeg({ quality: 85 })
+    .toBuffer()
+
+  const srcMeta = await sharp(sourceWithExif).metadata()
+  assert.ok(srcMeta.exif && srcMeta.exif.byteLength > 0, 'Test fixture must contain EXIF bytes')
+
+  // Case A: strip_exif = true, generate_variants = true
+  const strippedWithVariants = await processImageUpload(new Uint8Array(sourceWithExif), 'camera.jpg', 'image/jpeg', {
+    auto_convert_format: 'jpeg',
+    compression_quality: 82,
+    lossless: false,
+    max_width: 4000,
+    max_height: 4000,
+    strip_exif: true,
+    generate_variants: true,
+  })
+  const strippedMeta = await sharp(strippedWithVariants.bytes).metadata()
+  assert.equal(strippedWithVariants.exifStripped, true)
+  assert.equal(strippedMeta.exif, undefined, 'EXIF metadata must be stripped when strip_exif is true')
+  assert.deepEqual(
+    strippedWithVariants.variants.map((v) => ({ name: v.name, width: v.width })),
+    [
+      { name: 'thumb', width: 320 },
+      { name: 'medium', width: 800 },
+      { name: 'large', width: 1600 },
+    ],
+  )
+
+  // Case B: strip_exif = false, generate_variants = false
+  const preservedNoVariants = await processImageUpload(new Uint8Array(sourceWithExif), 'camera.jpg', 'image/jpeg', {
+    auto_convert_format: 'jpeg',
+    compression_quality: 82,
+    lossless: false,
+    max_width: 4000,
+    max_height: 4000,
+    strip_exif: false,
+    generate_variants: false,
+  })
+  const preservedMeta = await sharp(preservedNoVariants.bytes).metadata()
+  assert.equal(preservedNoVariants.exifStripped, false)
+  assert.ok(preservedMeta.exif && preservedMeta.exif.byteLength > 0, 'EXIF metadata must be preserved when strip_exif is false')
+  assert.equal(preservedNoVariants.variants.length, 0, 'No responsive variants should be generated when generate_variants is false')
+})
+
+test('13. New PNG and JPEG uploads save in .webp by default', async () => {
+  const defaultPolicy = defaultWorkspacePolicy()
+  assert.equal(defaultPolicy.auto_convert_format, 'webp')
+
+  const pngBuf = await sharp({
+    create: { width: 400, height: 240, channels: 4, background: { r: 255, g: 111, b: 26, alpha: 0.85 } },
+  })
+    .png()
+    .toBuffer()
+
+  const pngProcessed = await processImageUpload(new Uint8Array(pngBuf), 'logo.png', 'image/png', {
+    auto_convert_format: defaultPolicy.auto_convert_format,
+    compression_quality: defaultPolicy.compression_quality,
+    lossless: defaultPolicy.lossless,
+    max_width: defaultPolicy.max_width,
+    max_height: defaultPolicy.max_height,
+    strip_exif: defaultPolicy.strip_exif,
+    generate_variants: defaultPolicy.generate_variants,
+  })
+  assert.equal(pngProcessed.filename, 'logo.webp')
+  assert.equal(pngProcessed.contentType, 'image/webp')
+  assert.equal(Buffer.from(pngProcessed.bytes.slice(0, 4)).toString('ascii'), 'RIFF')
+  assert.equal(Buffer.from(pngProcessed.bytes.slice(8, 12)).toString('ascii'), 'WEBP')
+})
+
+

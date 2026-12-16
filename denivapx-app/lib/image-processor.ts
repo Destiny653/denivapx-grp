@@ -154,8 +154,9 @@ export async function processImageUpload(
     }
   }
 
+  const effectiveRequestedFormat = options.auto_convert_format || 'webp'
   const target = resolveTargetFormat(
-    options.auto_convert_format,
+    effectiveRequestedFormat,
     metadata.format,
     originalContentType,
     originalFilename,
@@ -199,10 +200,21 @@ export async function processImageUpload(
     optimizedBuffer = res.data
     info = res.info
   } catch {
-    // Fallback without preserving incompatible metadata chunks across formats
-    const res = await runEncode(false)
-    optimizedBuffer = res.data
-    info = res.info
+    try {
+      // Fallback without preserving incompatible metadata chunks across formats
+      const res = await runEncode(false)
+      optimizedBuffer = res.data
+      info = res.info
+    } catch {
+      // Final safe fallback: clean single-frame WebP conversion so uploads never remain raw PNG/JPEG when WebP is selected
+      const res = await sharp(inputBytes, { failOn: 'none' })
+        .rotate()
+        .toColorspace('srgb')
+        .webp({ quality, lossless: options.lossless })
+        .toBuffer({ resolveWithObject: true })
+      optimizedBuffer = res.data
+      info = res.info
+    }
   }
 
   const variants: ProcessedVariant[] = []

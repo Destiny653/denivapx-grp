@@ -1,9 +1,18 @@
-import type { DenivapxOptions, Image, ImageUploadInput } from "./types.js";
+import type { DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
 import { DenivapxError } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 const runtimeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+
+type ApiImageVariant = {
+  name: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  content_type: string;
+  url: string;
+};
 
 type ApiImage = {
   id: string;
@@ -12,9 +21,25 @@ type ApiImage = {
   description?: string | null;
   content_type: string;
   size_bytes: number;
+  original_size_bytes?: number | null;
+  width?: number | null;
+  height?: number | null;
+  exif_stripped?: boolean;
+  variants?: ApiImageVariant[];
   url: string;
   created_at: string;
 };
+
+function toVariant(payload: ApiImageVariant): ImageVariant {
+  return {
+    name: payload.name,
+    width: payload.width,
+    height: payload.height,
+    sizeBytes: payload.size_bytes,
+    contentType: payload.content_type,
+    url: payload.url,
+  };
+}
 
 function toImage(payload: ApiImage): Image {
   return {
@@ -24,6 +49,11 @@ function toImage(payload: ApiImage): Image {
     description: payload.description ?? null,
     contentType: payload.content_type,
     sizeBytes: payload.size_bytes,
+    originalSizeBytes: payload.original_size_bytes ?? null,
+    width: payload.width ?? null,
+    height: payload.height ?? null,
+    ...(payload.exif_stripped !== undefined ? { exifStripped: payload.exif_stripped } : {}),
+    ...(Array.isArray(payload.variants) ? { variants: payload.variants.map(toVariant) } : {}),
     url: payload.url,
     createdAt: payload.created_at,
   };
@@ -76,14 +106,24 @@ export class Denivapx {
   private readonly token: string;
   private readonly timeoutMs: number;
 
-  constructor(options: DenivapxOptions) {
-    if (!options.token.trim()) throw new Error("Denivapx token is required");
-    this.token = options.token;
-    const resolvedBaseUrl = options.baseUrl ?? runtimeEnv?.DENIVAPX_BASE_URL;
-    if (!resolvedBaseUrl) throw new Error("DENIVAPX_BASE_URL is required when baseUrl is not provided");
+  constructor(options: DenivapxOptions = {}) {
+    const resolvedToken = (options.token ?? runtimeEnv?.DENIVAPX_TOKEN ?? "").trim();
+    if (!resolvedToken) {
+      throw new Error("DENIVAPX_TOKEN is required (pass { token } or set process.env.DENIVAPX_TOKEN)");
+    }
+    this.token = resolvedToken;
+    const resolvedBaseUrl = (options.baseUrl ?? runtimeEnv?.DENIVAPX_BASE_URL ?? "").trim();
+    if (!resolvedBaseUrl) {
+      throw new Error("DENIVAPX_BASE_URL is required (pass { baseUrl } or set process.env.DENIVAPX_BASE_URL)");
+    }
     this.baseUrl = resolvedBaseUrl.replace(/\/$/, "");
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.images = new ImagesResource(this);
+  }
+
+  /** Create a client directly from `DENIVAPX_TOKEN` and `DENIVAPX_BASE_URL` environment variables. */
+  static fromEnv(overrides: DenivapxOptions = {}): Denivapx {
+    return new Denivapx(overrides);
   }
 
   async request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -107,5 +147,9 @@ export class Denivapx {
   }
 }
 
-export type { DenivapxOptions, Image, ImageUploadInput } from "./types.js";
+export function createDenivapx(options: DenivapxOptions = {}): Denivapx {
+  return new Denivapx(options);
+}
+
+export type { DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
 export { DenivapxError } from "./types.js";
