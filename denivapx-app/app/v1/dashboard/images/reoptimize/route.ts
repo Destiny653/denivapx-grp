@@ -131,7 +131,7 @@ export async function POST(request: NextRequest) {
     org.id,
     user,
     'images.reoptimized',
-    `Re-optimized ${updatedCount} workspace image${updatedCount === 1 ? '' : 's'} to ${org.auto_convert_format.toUpperCase()} (${org.compression_quality}%, max ${org.max_width}×${org.max_height})`,
+    `Re-optimized ${updatedCount} workspace image${updatedCount === 1 ? '' : 's'} to ${(org.auto_convert_format || 'webp')?.toUpperCase()} (${org.compression_quality}%, max ${org.max_width}×${org.max_height})`,
     { updated_count: updatedCount, format: org.auto_convert_format, quality: org.compression_quality },
   )
   recordRequestEvent(org.id, 'POST', '/v1/dashboard/images/reoptimize', 200, performance.now() - startedAt)

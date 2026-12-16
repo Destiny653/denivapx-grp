@@ -626,7 +626,7 @@ function App({ user }: DashboardProps) {
       (file) => !allowedExtensions.includes(file.name.split('.').pop()?.toLowerCase() ?? ''),
     )
     if (invalid) {
-      setToast(`Accepted formats: ${allowedExtensions.map((extension) => extension.toUpperCase()).join(', ')}.`)
+      setToast(`Accepted formats: ${allowedExtensions.map((extension) => extension?.toUpperCase()).join(', ')}.`)
       return
     }
     const oversized = candidates.find((file) => file.size > maxUploadBytes)
@@ -694,9 +694,9 @@ function App({ user }: DashboardProps) {
 
       await apiRequest<ImageRecord[]>('/dashboard/images', { method: 'POST', body: formData })
       setUploadOpen(false)
-      const savedFormat = (autoConvertFormat || 'webp').toUpperCase()
+      const savedFormat = (autoConvertFormat || 'webp')?.toUpperCase()
       setToast(
-        `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} converted & saved as .${savedFormat.toLowerCase()}.`,
+        `${selectedFiles.length} image${selectedFiles.length === 1 ? '' : 's'} converted & saved as .${savedFormat?.toLowerCase() ?? 'webp'}.`,
       )
       await loadDashboard(activeOrganization.id)
     } catch (uploadError) {
@@ -969,7 +969,7 @@ function App({ user }: DashboardProps) {
       })
       await loadDashboard(activeOrganization.id)
       setToast(
-        `${settingsDirty ? 'Settings saved and ' : ''}${reopt.updated_count} image${reopt.updated_count === 1 ? '' : 's'} converted to ${autoConvertFormat.toUpperCase()} (${lossless ? 'Lossless' : `${clampedQuality}%`}).`,
+        `${settingsDirty ? 'Settings saved and ' : ''}${reopt.updated_count} image${reopt.updated_count === 1 ? '' : 's'} converted to ${(autoConvertFormat || 'webp')?.toUpperCase()} (${lossless ? 'Lossless' : `${clampedQuality}%`}).`,
       )
     } catch (reoptError) {
       await loadDashboard(activeOrganization.id).catch(() => undefined)
@@ -1463,7 +1463,7 @@ function Sidebar({
           aria-haspopup="listbox"
         >
           <div className="workspace-avatar">
-            {role === 'admin' && !activeOrganizationId ? 'AD' : organizationName.slice(0, 2).toUpperCase()}
+            {role === 'admin' && !activeOrganizationId ? 'AD' : organizationName?.slice(0, 2)?.toUpperCase() || 'WS'}
           </div>
           <div className="workspace-copy">
             <span className="workspace-label">{role === 'admin' ? 'Platform admin' : 'Your organizations'}</span>
@@ -3408,7 +3408,7 @@ function SettingsPage(props: {
               </label>
               <label className="field">
                 <span>Accepted formats</span>
-                <input value={props.allowedExtensions.map((ext) => ext.toUpperCase()).join(', ')} readOnly />
+                <input value={props.allowedExtensions.map((ext) => ext?.toUpperCase()).join(', ')} readOnly />
               </label>
             </div>
           </section>
@@ -4004,7 +4004,7 @@ function SettingsPage(props: {
               </>
             ) : (
               <span>
-                Settings persisted · Format: <b>{props.autoConvertFormat.toUpperCase()}</b> · Quality:{' '}
+                Settings persisted · Format: <b>{(props.autoConvertFormat || 'webp')?.toUpperCase()}</b> · Quality:{' '}
                 <b>{props.lossless ? 'Lossless' : `${props.compressionQuality}%`}</b> · Max:{' '}
                 <b>{props.maxWidth}×{props.maxHeight}px</b>
               </span>
@@ -4262,7 +4262,7 @@ function UploadModal({
           <span>
             {hasFiles
               ? selectedFiles.map((file) => file.name).join(', ')
-              : `${allowedExtensions.map((extension) => extension.toUpperCase()).join(', ')} up to ${formatBytes(maxUploadBytes)} each`}
+              : `${allowedExtensions.map((extension) => extension?.toUpperCase()).join(', ')} up to ${formatBytes(maxUploadBytes)} each`}
           </span>
           <span className="dropzone-action">Browse files</span>
         </label>
@@ -4295,7 +4295,7 @@ function UploadModal({
           <div>
             <strong>Optimization pipeline active</strong>
             <span>
-              Format: {autoConvertFormat.toUpperCase()} · Quality: {compressionQuality}% · Max: {maxWidth}×{maxHeight}px ·{' '}
+              Format: {(autoConvertFormat || 'webp')?.toUpperCase()} · Quality: {compressionQuality}% · Max: {maxWidth}×{maxHeight}px ·{' '}
               {stripExif ? 'EXIF stripped' : 'EXIF preserved'}
             </span>
           </div>

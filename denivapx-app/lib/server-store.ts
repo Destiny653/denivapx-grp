@@ -449,7 +449,7 @@ export function getConfig() {
     .map((item) => item.trim().toLowerCase().replace(/^\./, ''))
     .filter(Boolean)
 
-  const driverEnv = (process.env.DVX_STORAGE_DRIVER || 'DVX_OBJECT_STORE').trim().toUpperCase()
+  const driverEnv = (process.env.DVX_STORAGE_DRIVER || 'DVX_OBJECT_STORE')?.trim()?.toUpperCase()
   const storageDriver: DvxStorageDriver = driverEnv === 'DVX_LOCAL_FS' ? 'DVX_LOCAL_FS' : 'DVX_OBJECT_STORE'
 
   return {
@@ -1110,13 +1110,13 @@ export function organizationSummary(org: OrganizationRecord) {
   }
   const latestEvent = store.requestEvents.find((event) => event.organization_id === org.id)
   const initials =
-    org.name
+    (org.name || '')
       .split(/\s+/)
       .filter(Boolean)
       .map((part) => part[0])
       .join('')
       .slice(0, 2)
-      .toUpperCase() || 'OR'
+      ?.toUpperCase() || 'OR'
 
   return {
     id: org.id,
