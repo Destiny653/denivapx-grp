@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { handleBulkImageDelete } from '@/lib/bulk-delete'
 import { processImageUpload } from '@/lib/image-processor'
 import {
   checkWriteBudgetAndQuota,
@@ -149,4 +150,7 @@ export async function POST(request: NextRequest) {
   recordRequestEvent(auth.organizationId, 'POST', '/v1/images/bulk', 201, performance.now() - startedAt)
   saveStoreState()
   return NextResponse.json(uploaded, { status: 201 })
+}
+export async function DELETE(request: NextRequest) {
+  return handleBulkImageDelete(request, '/v1/images/bulk')
 }

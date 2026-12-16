@@ -31,6 +31,12 @@ export interface Image {
   createdAt: string;
 }
 
+export interface BulkDeleteResult {
+  deletedIds: string[];
+  notFoundIds: string[];
+  deletedCount: number;
+}
+
 export interface ImageUploadInput {
   file: Blob | ArrayBuffer | Uint8Array;
   filename: string;

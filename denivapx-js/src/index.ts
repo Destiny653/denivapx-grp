@@ -1,7 +1,8 @@
-import type { DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
+import type { BulkDeleteResult, DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
 import { DenivapxError } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const FALLBACK_DELETE_CONCURRENCY = 5;
 
 const runtimeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
 
@@ -28,6 +29,12 @@ type ApiImage = {
   variants?: ApiImageVariant[];
   url: string;
   created_at: string;
+};
+
+type ApiBulkDeleteResponse = {
+  deleted_ids: string[];
+  not_found_ids: string[];
+  deleted_count: number;
 };
 
 function toVariant(payload: ApiImageVariant): ImageVariant {
@@ -95,8 +102,69 @@ export class ImagesResource {
     return payload.map(toImage);
   }
 
-  async delete(imageId: string): Promise<void> {
-    await this.client.request<void>(`/v1/images/${encodeURIComponent(imageId)}`, { method: "DELETE" });
+  /** Delete a single image by ID, or pass an array of IDs to delete multiple images in one go. */
+  async delete(imageId: string): Promise<void>;
+  async delete(imageIds: readonly string[]): Promise<BulkDeleteResult>;
+  async delete(imageIdOrIds: string | readonly string[]): Promise<void | BulkDeleteResult> {
+    if (Array.isArray(imageIdOrIds)) {
+      return this.deleteMany(imageIdOrIds);
+    }
+    const cleaned = (imageIdOrIds as string).trim();
+    if (!cleaned) throw new Error("imageId is required");
+    await this.client.request<void>(`/v1/images/${encodeURIComponent(cleaned)}`, { method: "DELETE" });
+  }
+
+  /** Delete multiple images in a single bulk request (with automatic fallback for older servers). */
+  async deleteMany(imageIds: readonly string[]): Promise<BulkDeleteResult> {
+    const uniqueIds = Array.from(new Set(imageIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) {
+      throw new Error("deleteMany requires at least one image ID");
+    }
+
+    try {
+      const payload = await this.client.request<ApiBulkDeleteResponse>("/v1/images/bulk/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_ids: uniqueIds }),
+      });
+      return {
+        deletedIds: payload.deleted_ids,
+        notFoundIds: payload.not_found_ids,
+        deletedCount: payload.deleted_count,
+      };
+    } catch (error) {
+      // Seamless fallback if targeting an older server without /v1/images/bulk/delete
+      if (!(error instanceof DenivapxError) || (error.status !== 404 && error.status !== 405)) {
+        throw error;
+      }
+
+      const deletedIds: string[] = [];
+      const notFoundIds: string[] = [];
+      for (let i = 0; i < uniqueIds.length; i += FALLBACK_DELETE_CONCURRENCY) {
+        const batch = uniqueIds.slice(i, i + FALLBACK_DELETE_CONCURRENCY);
+        const results = await Promise.allSettled(
+          batch.map(async (id) => {
+            await this.client.request<void>(`/v1/images/${encodeURIComponent(id)}`, { method: "DELETE" });
+            return id;
+          }),
+        );
+        results.forEach((outcome, index) => {
+          const targetId = batch[index]!;
+          if (outcome.status === "fulfilled") {
+            deletedIds.push(targetId);
+          } else if (outcome.reason instanceof DenivapxError && outcome.reason.status === 404) {
+            notFoundIds.push(targetId);
+          } else {
+            throw outcome.reason;
+          }
+        });
+      }
+      return {
+        deletedIds,
+        notFoundIds,
+        deletedCount: deletedIds.length,
+      };
+    }
   }
 }
 
@@ -151,5 +219,5 @@ export function createDenivapx(options: DenivapxOptions = {}): Denivapx {
   return new Denivapx(options);
 }
 
-export type { DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
+export type { BulkDeleteResult, DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
 export { DenivapxError } from "./types.js";

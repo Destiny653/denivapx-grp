@@ -2587,7 +2587,11 @@ const image = await denivapx.images.upload({
 });
 
 console.log(image.filename); // "hero.${effectiveFormat}"
-console.log(image.url);      // Cached delivery URL`,
+console.log(image.url);      // Cached delivery URL
+
+// Delete a single image or multiple images in one go
+await denivapx.images.delete(image.id);
+await denivapx.images.deleteMany(["img-id-1", "img-id-2"]);`,
     },
     nextjs: {
       label: 'Next.js App Router (app/api/upload/route.ts)',
