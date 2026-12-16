@@ -14,6 +14,8 @@ import {
   Code2,
   Copy,
   Database,
+  Download,
+  Eye,
   FileImage,
   Globe,
   HardDrive,
@@ -22,6 +24,7 @@ import {
   LockKeyhole,
   LogOut,
   Plus,
+  RefreshCw,
   Search,
   Settings2,
   ShieldCheck,
@@ -204,12 +207,15 @@ type DashboardPayload = {
   metrics: {
     image_count: number
     storage_bytes: number
+    storage_saved_bytes?: number
     active_api_keys: number
     requests_30d: number
   }
   recent_requests: RequestRecord[]
   one_time_key: string | null
 }
+
+const ACTIVE_ORG_STORAGE_KEY = 'dvx_active_org_id'
 
 type DashboardProps = { user: DashboardUser }
 
@@ -305,6 +311,7 @@ function App({ user }: DashboardProps) {
   const [saving, setSaving] = useState(false)
   const [confirmDeleteImageId, setConfirmDeleteImageId] = useState<string | null>(null)
   const [confirmRevokeKeyId, setConfirmRevokeKeyId] = useState<string | null>(null)
+  const [previewImage, setPreviewImage] = useState<ImageRecord | null>(null)
 
   // Settings state
   const [filenameStrategy, setFilenameStrategy] = useState<'title' | 'id'>('title')
@@ -356,6 +363,11 @@ function App({ user }: DashboardProps) {
   const syncSettingsFromPayload = useCallback((result: DashboardPayload) => {
     if (result.organization) {
       setActiveOrgId(result.organization.id)
+      try {
+        window.localStorage.setItem(ACTIVE_ORG_STORAGE_KEY, result.organization.id)
+      } catch {
+        // Ignore storage errors
+      }
       setProfileName(result.organization.name)
       setProfileColor(result.organization.color || '#d8dedb')
     }
@@ -414,8 +426,15 @@ function App({ user }: DashboardProps) {
     let active = true
     const initialRoute = routeState(window.location.pathname)
     setActiveView(initialRoute.view)
+    let savedOrgId = ''
+    try {
+      savedOrgId = window.localStorage.getItem(ACTIVE_ORG_STORAGE_KEY) || ''
+    } catch {
+      savedOrgId = ''
+    }
+    const initialOrgId = initialRoute.orgId || savedOrgId
     void apiRequest<DashboardPayload>(
-      `/dashboard${initialRoute.orgId ? `?organization_id=${encodeURIComponent(initialRoute.orgId)}` : ''}`,
+      `/dashboard${initialOrgId ? `?organization_id=${encodeURIComponent(initialOrgId)}` : ''}`,
     )
       .then((result) => {
         if (!active) return
@@ -425,10 +444,30 @@ function App({ user }: DashboardProps) {
         setLoading(false)
       })
       .catch((loadError: unknown) => {
-        if (active) {
-          setError(loadError instanceof Error ? loadError.message : 'Unable to load workspace data.')
-          setLoading(false)
+        if (!active) return
+        if (initialOrgId && !initialRoute.orgId) {
+          try {
+            window.localStorage.removeItem(ACTIVE_ORG_STORAGE_KEY)
+          } catch {
+            // Ignore
+          }
+          void apiRequest<DashboardPayload>('/dashboard')
+            .then((fallbackResult) => {
+              if (!active) return
+              setDashboard(fallbackResult)
+              syncSettingsFromPayload(fallbackResult)
+              setLoading(false)
+            })
+            .catch((fallbackErr: unknown) => {
+              if (active) {
+                setError(fallbackErr instanceof Error ? fallbackErr.message : 'Unable to load workspace data.')
+                setLoading(false)
+              }
+            })
+          return
         }
+        setError(loadError instanceof Error ? loadError.message : 'Unable to load workspace data.')
+        setLoading(false)
       })
     return () => {
       active = false
@@ -496,6 +535,11 @@ function App({ user }: DashboardProps) {
   const selectOrganization = (organizationId: string) => {
     if (organizationId !== activeOrgId) setOneTimeKey('')
     setActiveOrgId(organizationId)
+    try {
+      window.localStorage.setItem(ACTIVE_ORG_STORAGE_KEY, organizationId)
+    } catch {
+      // Ignore storage errors
+    }
     void loadDashboard(organizationId).catch((loadError: unknown) => {
       setToast(loadError instanceof Error ? loadError.message : 'Unable to load this organization.')
     })
@@ -663,13 +707,94 @@ function App({ user }: DashboardProps) {
     }
   }
 
-  const saveSettings = async () => {
+  const settingsDirty = useMemo(() => {
+    const s = dashboard?.settings
+    if (!s) return false
+    const currentOrigins = allowedOriginsText
+      .split(/[\n,]+/)
+      .map((item) => item.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+      .join('\n')
+    const savedOrigins = (s.allowed_origins ?? []).join('\n')
+    return (
+      filenameStrategy !== s.filename_strategy ||
+      maxUploadBytes !== s.max_upload_bytes ||
+      storageLimitBytes !== s.storage_limit_bytes ||
+      monthlyWriteOpsLimit !== s.monthly_write_ops_limit ||
+      monthlyReadOpsLimit !== s.monthly_read_ops_limit ||
+      monthlySpendCapUsd !== s.monthly_spend_cap_usd ||
+      autoConvertFormat !== s.auto_convert_format ||
+      compressionQuality !== s.compression_quality ||
+      lossless !== s.lossless ||
+      maxWidth !== s.max_width ||
+      maxHeight !== s.max_height ||
+      stripExif !== s.strip_exif ||
+      generateVariants !== s.generate_variants ||
+      customDomain.trim() !== (s.custom_domain ?? '') ||
+      currentOrigins !== savedOrigins ||
+      enforceOriginAllowlist !== s.enforce_origin_allowlist ||
+      requireSignedUrls !== s.require_signed_urls ||
+      urlTtlSeconds !== s.url_ttl_seconds ||
+      cacheControlTtlSeconds !== s.cache_control_ttl_seconds ||
+      storageDriver !== s.storage_driver ||
+      objectStoreEndpoint.trim() !== (s.object_store_endpoint ?? '') ||
+      objectStoreBucket.trim() !== (s.object_store_bucket ?? '') ||
+      objectStoreRegion.trim() !== (s.object_store_region ?? '') ||
+      Boolean(objectStoreAccessKey.trim()) ||
+      Boolean(objectStoreSecretKey.trim()) ||
+      (retentionDays ? Number(retentionDays) : null) !== s.retention_days ||
+      capacityPolicy !== s.capacity_policy ||
+      alertThresholdPct !== s.alert_threshold_pct ||
+      webhookUrl.trim() !== (s.webhook_url ?? '') ||
+      Boolean(webhookSecret.trim()) ||
+      JSON.stringify([...webhookEvents].sort()) !== JSON.stringify([...(s.webhook_events ?? [])].sort())
+    )
+  }, [
+    dashboard?.settings,
+    filenameStrategy,
+    maxUploadBytes,
+    storageLimitBytes,
+    monthlyWriteOpsLimit,
+    monthlyReadOpsLimit,
+    monthlySpendCapUsd,
+    autoConvertFormat,
+    compressionQuality,
+    lossless,
+    maxWidth,
+    maxHeight,
+    stripExif,
+    generateVariants,
+    customDomain,
+    allowedOriginsText,
+    enforceOriginAllowlist,
+    requireSignedUrls,
+    urlTtlSeconds,
+    cacheControlTtlSeconds,
+    storageDriver,
+    objectStoreEndpoint,
+    objectStoreBucket,
+    objectStoreRegion,
+    objectStoreAccessKey,
+    objectStoreSecretKey,
+    retentionDays,
+    capacityPolicy,
+    alertThresholdPct,
+    webhookUrl,
+    webhookSecret,
+    webhookEvents,
+  ])
+
+  const saveSettings = async (reoptimizeExisting = false) => {
     if (!activeOrganization) return
     setSaving(true)
     const allowedOrigins = allowedOriginsText
       .split(/[\n,]+/)
       .map((item) => item.trim())
       .filter(Boolean)
+
+    const clampedWidth = Math.min(8192, Math.max(64, Number.isFinite(maxWidth) && maxWidth > 0 ? Math.round(maxWidth) : 4000))
+    const clampedHeight = Math.min(8192, Math.max(64, Number.isFinite(maxHeight) && maxHeight > 0 ? Math.round(maxHeight) : 4000))
+    const clampedQuality = Math.min(100, Math.max(1, Number.isFinite(compressionQuality) && compressionQuality > 0 ? Math.round(compressionQuality) : 82))
 
     try {
       await apiRequest('/dashboard/settings', {
@@ -684,10 +809,10 @@ function App({ user }: DashboardProps) {
           monthly_read_ops_limit: monthlyReadOpsLimit,
           monthly_spend_cap_usd: monthlySpendCapUsd,
           auto_convert_format: autoConvertFormat,
-          compression_quality: compressionQuality,
+          compression_quality: clampedQuality,
           lossless,
-          max_width: maxWidth,
-          max_height: maxHeight,
+          max_width: clampedWidth,
+          max_height: clampedHeight,
           strip_exif: stripExif,
           generate_variants: generateVariants,
           custom_domain: customDomain.trim() || null,
@@ -710,8 +835,20 @@ function App({ user }: DashboardProps) {
           webhook_events: webhookEvents,
         }),
       })
-      await loadDashboard(activeOrganization.id)
-      setToast('Workspace control plane settings saved.')
+      if (reoptimizeExisting) {
+        const reopt = await apiRequest<{ updated_count: number }>('/dashboard/images/reoptimize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ organization_id: activeOrganization.id }),
+        })
+        await loadDashboard(activeOrganization.id)
+        setToast(
+          `Settings saved and ${reopt.updated_count} image${reopt.updated_count === 1 ? '' : 's'} converted to ${autoConvertFormat.toUpperCase()} (${clampedQuality}%).`,
+        )
+      } else {
+        await loadDashboard(activeOrganization.id)
+        setToast('Workspace control plane settings saved.')
+      }
     } catch (saveError) {
       setToast(saveError instanceof Error ? saveError.message : 'Unable to save settings.')
     } finally {
@@ -770,6 +907,11 @@ function App({ user }: DashboardProps) {
       })
       setDeleteOrgConfirmInput('')
       setActiveOrgId('')
+      try {
+        window.localStorage.removeItem(ACTIVE_ORG_STORAGE_KEY)
+      } catch {
+        // Ignore storage errors
+      }
       await loadDashboard()
       navigate('organizations')
       setToast('Workspace deleted.')
@@ -816,6 +958,7 @@ function App({ user }: DashboardProps) {
         openOrganizations={() => navigate('organizations')}
       />
       <div className="main-shell">
+        <PageWatermark />
         <header className="topbar">
           <div className="breadcrumbs">
             <span className="breadcrumb-muted">{activeOrganization?.name ?? 'Denivapx'}</span>
@@ -833,7 +976,7 @@ function App({ user }: DashboardProps) {
             >
               <Activity size={16} />
             </button>
-            <button className="button button-dark" onClick={openUpload} disabled={!canManageWorkspace}>
+            <button className="button button-accent" onClick={openUpload} disabled={!canManageWorkspace}>
               <Upload size={16} /> Upload image
             </button>
           </div>
@@ -852,6 +995,7 @@ function App({ user }: DashboardProps) {
               navigate={navigate}
               openUpload={openUpload}
               onSelectOrganization={(id) => navigate('org-detail', id)}
+              onPreviewImage={(image) => setPreviewImage(image)}
               isAdmin={user.role === 'admin'}
               organizations={organizationList}
             />
@@ -862,6 +1006,7 @@ function App({ user }: DashboardProps) {
               searchTerm={searchTerm}
               setSearchTerm={setSearchTerm}
               openUpload={openUpload}
+              onPreviewImage={(image) => setPreviewImage(image)}
               deleteImage={(image) => void deleteImage(image)}
               confirmDeleteImageId={confirmDeleteImageId}
               cancelDelete={() => setConfirmDeleteImageId(null)}
@@ -894,6 +1039,7 @@ function App({ user }: DashboardProps) {
               showToken={showToken}
               setShowToken={setShowToken}
               openUpload={openUpload}
+              onPreviewImage={(image) => setPreviewImage(image)}
               copyText={copyText}
               clearOneTimeKey={() => setOneTimeKey('')}
               revokeApiKey={(key) => void revokeApiKey(key)}
@@ -1004,7 +1150,10 @@ function App({ user }: DashboardProps) {
               setDeleteOrgConfirmInput={setDeleteOrgConfirmInput}
               deleteOrganization={() => void deleteWorkspaceOrganization()}
               saving={saving}
-              saveSettings={() => void saveSettings()}
+              settingsDirty={settingsDirty}
+              imageCount={activeImages.length}
+              saveSettings={() => void saveSettings(false)}
+              saveAndReoptimize={() => void saveSettings(true)}
             />
           )}
           {activeView !== 'organizations' && !activeOrganization && (
@@ -1022,14 +1171,39 @@ function App({ user }: DashboardProps) {
         </main>
       </div>
 
+      {previewImage && (
+        <ImagePreviewModal
+          image={previewImage}
+          close={() => setPreviewImage(null)}
+          copyText={copyText}
+          onDelete={async (img) => {
+            if (!activeOrganization) return
+            try {
+              await apiRequest(
+                `/dashboard/images/${encodeURIComponent(img.id)}?organization_id=${encodeURIComponent(activeOrganization.id)}`,
+                { method: 'DELETE' },
+              )
+              setPreviewImage(null)
+              setConfirmDeleteImageId(null)
+              await loadDashboard(activeOrganization.id)
+              setToast('Image deleted.')
+            } catch (deleteError) {
+              setToast(deleteError instanceof Error ? deleteError.message : 'Unable to delete image.')
+            }
+          }}
+        />
+      )}
       {uploadOpen && (
         <UploadModal
           selectedFiles={selectedFiles}
           uploadTitle={uploadTitle}
           uploadDescription={uploadDescription}
           maxUploadBytes={maxUploadBytes}
-          autoConvertFormat={autoConvertFormat}
-          stripExif={stripExif}
+          autoConvertFormat={dashboard.settings?.auto_convert_format ?? autoConvertFormat}
+          compressionQuality={dashboard.settings?.compression_quality ?? compressionQuality}
+          maxWidth={dashboard.settings?.max_width ?? maxWidth}
+          maxHeight={dashboard.settings?.max_height ?? maxHeight}
+          stripExif={dashboard.settings?.strip_exif ?? stripExif}
           setUploadTitle={setUploadTitle}
           setUploadDescription={setUploadDescription}
           handleFiles={handleFiles}
@@ -1149,9 +1323,6 @@ function Sidebar({
 
   return (
     <aside className="sidebar">
-      <div className="brand-lockup">
-        <img className="brand-logo" src="/denivapx-logo.png" alt="Denivapx" />
-      </div>
       <div className="workspace-switcher-wrap" ref={switcherRef}>
         <button
           type="button"
@@ -1332,6 +1503,14 @@ function PanelHeading({
   )
 }
 
+function PageWatermark() {
+  return (
+    <div className="page-watermark" aria-hidden="true">
+      <img src="/denivapx-logo.png" alt="" />
+    </div>
+  )
+}
+
 function OverviewPage({
   organization,
   organizations,
@@ -1344,6 +1523,7 @@ function OverviewPage({
   navigate,
   openUpload,
   onSelectOrganization,
+  onPreviewImage,
   isAdmin,
 }: {
   organization: Organization | null
@@ -1357,10 +1537,12 @@ function OverviewPage({
   navigate: (view: View) => void
   openUpload: () => void
   onSelectOrganization: (id: string) => void
+  onPreviewImage: (image: ImageRecord) => void
   isAdmin: boolean
 }) {
   const showThresholdAlert =
     metering !== null && metering.storage_utilization_pct >= alertThresholdPct
+  const savedBytes = metrics.storage_saved_bytes ?? 0
 
   return (
     <>
@@ -1374,7 +1556,7 @@ function OverviewPage({
         }
         actions={
           <>
-            <button className="button button-dark" onClick={openUpload} disabled={!organization}>
+            <button className="button button-accent" onClick={openUpload} disabled={!organization}>
               <Upload size={16} /> Upload image
             </button>
             <button className="button button-light" onClick={() => navigate('settings')}>
@@ -1401,20 +1583,22 @@ function OverviewPage({
         <StatCard
           label="Storage used"
           value={formatBytes(metrics.storage_bytes)}
+          accent
           detail={
-            metering
-              ? `${metering.storage_gb_months.toFixed(4)} GB-mo retained`
-              : organization
-                ? `of ${formatBytes(organization.storage_limit_bytes)} limit`
-                : 'across workspaces'
+            organization
+              ? `Allocated ${formatBytes(organization.storage_limit_bytes)} · ${
+                  metering ? `${metering.storage_utilization_pct.toFixed(1)}%` : '0%'
+                }`
+              : 'across workspaces'
           }
           icon={HardDrive}
         />
         <StatCard
-          label="Class A write ops"
-          value={(metering?.write_ops_total ?? 0).toLocaleString()}
-          detail={metering ? `of ${metering.write_ops_limit.toLocaleString()} included` : `${metrics.image_count} stored`}
-          icon={Upload}
+          label="Saved via optimization"
+          value={formatBytes(savedBytes)}
+          accent
+          detail={`${metrics.image_count} stored · ${metering?.write_ops_total ?? 0} Class A writes`}
+          icon={Sliders}
         />
         <StatCard
           label="Class B read ops"
@@ -1425,6 +1609,7 @@ function OverviewPage({
         <StatCard
           label="Est. monthly overage"
           value={metering ? `$${metering.estimated_cost.total_usd.toFixed(4)}` : `$0.0000`}
+          accent
           detail={
             metering
               ? `Cap $${metering.estimated_cost.spend_cap_usd.toFixed(2)} · $0 egress`
@@ -1546,7 +1731,7 @@ function OverviewPage({
                   <span />
                 </div>
                 {images.slice(0, 5).map((image) => (
-                  <AssetRow key={image.id} image={image} />
+                  <AssetRow key={image.id} image={image} onPreview={() => onPreviewImage(image)} />
                 ))}
               </div>
             ) : (
@@ -1616,11 +1801,13 @@ function StatCard({
   value,
   detail,
   icon: Icon,
+  accent = false,
 }: {
   label: string
   value: string
   detail: string
   icon: typeof Activity
+  accent?: boolean
 }) {
   return (
     <div className="stat-card">
@@ -1628,7 +1815,7 @@ function StatCard({
         <span>{label}</span>
         <Icon size={16} />
       </div>
-      <div className="stat-value">{value}</div>
+      <div className={`stat-value ${accent ? 'accent' : ''}`}>{value}</div>
       <div className="stat-bottom">
         <span>{detail}</span>
       </div>
@@ -1636,13 +1823,11 @@ function StatCard({
   )
 }
 
-function AssetRow({ image }: { image: ImageRecord }) {
+function AssetRow({ image, onPreview }: { image: ImageRecord; onPreview: () => void }) {
   return (
     <div className="asset-row">
-      <div className="asset-name">
-        <div className="asset-thumb">
-          <FileImage size={18} />
-        </div>
+      <button type="button" className="asset-row-trigger" onClick={onPreview}>
+        <img className="asset-thumb" src={image.url} alt="" />
         <div>
           <strong>{image.filename}</strong>
           <span>
@@ -1650,21 +1835,21 @@ function AssetRow({ image }: { image: ImageRecord }) {
             {image.savings_pct ? ` · -${image.savings_pct}% saved` : ''}
           </span>
         </div>
-      </div>
+      </button>
       <span className="asset-size">{formatBytes(image.size_bytes)}</span>
       <span className="asset-date">{formatDate(image.created_at)}</span>
       <span className="status-tag ready">
         <Check size={12} /> {image.exif_stripped ? 'clean' : 'stored'}
       </span>
-      <a
+      <button
+        type="button"
         className="icon-button tiny"
-        href={image.url}
-        target="_blank"
-        rel="noreferrer"
-        aria-label={`Open ${image.filename}`}
+        onClick={onPreview}
+        aria-label={`Preview ${image.filename}`}
+        title="Preview image"
       >
-        <ArrowUpRight size={15} />
-      </a>
+        <Eye size={15} />
+      </button>
     </div>
   )
 }
@@ -1674,6 +1859,7 @@ function ImagesPage({
   searchTerm,
   setSearchTerm,
   openUpload,
+  onPreviewImage,
   deleteImage,
   confirmDeleteImageId,
   cancelDelete,
@@ -1683,6 +1869,7 @@ function ImagesPage({
   searchTerm: string
   setSearchTerm: (value: string) => void
   openUpload: () => void
+  onPreviewImage: (image: ImageRecord) => void
   deleteImage: (image: ImageRecord) => void
   confirmDeleteImageId: string | null
   cancelDelete: () => void
@@ -1693,9 +1880,9 @@ function ImagesPage({
       <PageIntro
         eyebrow="Live image library"
         title="Stored & optimized images"
-        description="Browse processed assets, compression savings, EXIF status, and responsive variants."
+        description="Click any image to preview it in place, inspect compression savings, switch variants, or copy delivery URLs."
         actions={
-          <button className="button button-dark" onClick={openUpload}>
+          <button className="button button-accent" onClick={openUpload}>
             <Upload size={16} /> Upload image
           </button>
         }
@@ -1727,11 +1914,23 @@ function ImagesPage({
             {images.map((image) => (
               <div className="library-row" key={image.id}>
                 <div className="library-image-cell">
-                  <a href={image.url} target="_blank" rel="noreferrer">
+                  <button
+                    type="button"
+                    className="thumb-preview-btn"
+                    onClick={() => onPreviewImage(image)}
+                    aria-label={`Preview ${image.filename}`}
+                  >
                     <img className="asset-thumb large" src={image.url} alt="" />
-                  </a>
+                  </button>
                   <div>
-                    <strong>{image.filename}</strong>
+                    <button
+                      type="button"
+                      className="text-button"
+                      style={{ padding: 0, fontFamily: 'inherit', fontSize: 12, fontWeight: 600 }}
+                      onClick={() => onPreviewImage(image)}
+                    >
+                      {image.filename}
+                    </button>
                     <span>
                       {image.title || image.id}
                       {image.exif_stripped ? ' · EXIF stripped' : ''}
@@ -1770,28 +1969,38 @@ function ImagesPage({
                   <Copy size={14} />
                 </button>
                 <span className="org-date">{formatDate(image.created_at)}</span>
-                {confirmDeleteImageId === image.id ? (
-                  <div style={{ display: 'flex', gap: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="icon-button tiny"
+                    aria-label={`Preview ${image.filename}`}
+                    onClick={() => onPreviewImage(image)}
+                  >
+                    <Eye size={14} />
+                  </button>
+                  {confirmDeleteImageId === image.id ? (
+                    <>
+                      <button
+                        className="button button-danger"
+                        style={{ minHeight: 28, padding: '0 8px' }}
+                        onClick={() => deleteImage(image)}
+                      >
+                        Confirm
+                      </button>
+                      <button className="icon-button tiny" onClick={cancelDelete} aria-label="Cancel delete">
+                        <X size={14} />
+                      </button>
+                    </>
+                  ) : (
                     <button
-                      className="button button-danger"
-                      style={{ minHeight: 28, padding: '0 8px' }}
+                      className="icon-button tiny"
+                      aria-label={`Delete ${image.filename}`}
                       onClick={() => deleteImage(image)}
                     >
-                      Confirm
+                      <Trash2 size={14} />
                     </button>
-                    <button className="icon-button tiny" onClick={cancelDelete} aria-label="Cancel delete">
-                      <X size={14} />
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    className="icon-button tiny"
-                    aria-label={`Delete ${image.filename}`}
-                    onClick={() => deleteImage(image)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                )}
+                  )}
+                </div>
               </div>
             ))}
           </>
@@ -1915,6 +2124,7 @@ function OrganizationDetailPage({
   showToken,
   setShowToken,
   openUpload,
+  onPreviewImage,
   copyText,
   clearOneTimeKey,
   revokeApiKey,
@@ -1930,6 +2140,7 @@ function OrganizationDetailPage({
   showToken: boolean
   setShowToken: (visible: boolean) => void
   openUpload: () => void
+  onPreviewImage: (image: ImageRecord) => void
   copyText: (value: string, message: string) => void
   clearOneTimeKey: () => void
   revokeApiKey: (key: ApiKey) => void
@@ -2010,7 +2221,7 @@ function OrganizationDetailPage({
           action={<span className="panel-count">{images.length} loaded</span>}
         />
         {images.length ? (
-          images.map((image) => <AssetRow key={image.id} image={image} />)
+          images.map((image) => <AssetRow key={image.id} image={image} onPreview={() => onPreviewImage(image)} />)
         ) : (
           <EmptyState title="No uploads yet" message="This organization's uploaded images will appear here." />
         )}
@@ -2035,22 +2246,24 @@ function OneTimeKey({
   return (
     <div className="one-time-key">
       <div>
-        <div className="eyebrow">Copy this key now</div>
-        <strong>Secret shown once</strong>
-        <span>The server stores only its hash. You cannot retrieve the full key later.</span>
+        <div className="one-time-key-title">
+          <span className="view-once-badge">VIEW ONCE</span>
+          <strong>API Secret Key</strong>
+        </div>
+        <span>The server stores only its hash. Copy this secret now before dismissing.</span>
       </div>
       <code>{show ? token : `${token.slice(0, 12)}••••••••••••`}</code>
       <button className="button button-light" onClick={() => setShow(!show)}>
         {show ? 'Hide' : 'Reveal'}
       </button>
       <button
-        className="button button-dark"
+        className="button button-accent"
         onClick={() => {
           void copyText(token, 'API key copied.')
           clear()
         }}
       >
-        <Copy size={14} /> Copy and dismiss
+        <Copy size={14} /> Copy key
       </button>
     </div>
   )
@@ -2336,7 +2549,10 @@ function SettingsPage(props: {
   setDeleteOrgConfirmInput: (v: string) => void
   deleteOrganization: () => void
   saving: boolean
+  settingsDirty: boolean
+  imageCount: number
   saveSettings: () => void
+  saveAndReoptimize: () => void
 }) {
   const uploadMegabytes = Math.round(props.maxUploadBytes / 1024 ** 2)
   const storageGigabytes = Math.round(props.storageLimitBytes / 1024 ** 3)
@@ -2357,9 +2573,16 @@ function SettingsPage(props: {
         description="Configure image processing, origin access controls, DVX metering quotas, lifecycle rules, and audit governance."
         actions={
           props.activeTab !== 'governance' ? (
-            <button className="button button-dark" disabled={props.saving} onClick={props.saveSettings}>
-              {props.saving ? 'Saving…' : 'Save changes'}
-            </button>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {props.settingsDirty && <span className="unsaved-pill">Unsaved changes</span>}
+              <button
+                className={`button ${props.settingsDirty ? 'button-accent' : 'button-dark'}`}
+                disabled={props.saving}
+                onClick={props.saveSettings}
+              >
+                {props.saving ? 'Saving…' : 'Save changes'}
+              </button>
+            </div>
           ) : undefined
         }
       />
@@ -2480,20 +2703,34 @@ function SettingsPage(props: {
                   <span>Max width (px)</span>
                   <input
                     type="number"
-                    min={256}
+                    min={64}
                     max={8192}
-                    value={props.maxWidth}
-                    onChange={(e) => props.setMaxWidth(Number(e.target.value))}
+                    value={props.maxWidth || ''}
+                    onChange={(e) => {
+                      const v = e.target.value
+                      props.setMaxWidth(v === '' ? 0 : Number(v))
+                    }}
+                    onBlur={() => {
+                      if (!props.maxWidth || props.maxWidth < 64) props.setMaxWidth(64)
+                      else if (props.maxWidth > 8192) props.setMaxWidth(8192)
+                    }}
                   />
                 </label>
                 <label className="field">
                   <span>Max height (px)</span>
                   <input
                     type="number"
-                    min={256}
+                    min={64}
                     max={8192}
-                    value={props.maxHeight}
-                    onChange={(e) => props.setMaxHeight(Number(e.target.value))}
+                    value={props.maxHeight || ''}
+                    onChange={(e) => {
+                      const v = e.target.value
+                      props.setMaxHeight(v === '' ? 0 : Number(v))
+                    }}
+                    onBlur={() => {
+                      if (!props.maxHeight || props.maxHeight < 64) props.setMaxHeight(64)
+                      else if (props.maxHeight > 8192) props.setMaxHeight(8192)
+                    }}
                   />
                 </label>
               </div>
@@ -2758,8 +2995,22 @@ function SettingsPage(props: {
                 <strong>{formatBytes(Math.max(props.storageLimitBytes - props.usedBytes, 0))}</strong>
               </div>
               <div>
-                <span>Limit</span>
-                <strong>{formatBytes(props.storageLimitBytes)}</strong>
+                <span>Allocated limit</span>
+                <strong className="metric-accent">{formatBytes(props.storageLimitBytes)}</strong>
+              </div>
+            </div>
+            <div style={{ padding: '0 20px 18px' }}>
+              <div className="dvx-progress-track">
+                <div
+                  className="dvx-progress-fill"
+                  style={{
+                    width: `${
+                      props.storageLimitBytes > 0
+                        ? Math.min(100, (props.usedBytes / props.storageLimitBytes) * 100)
+                        : 0
+                    }%`,
+                  }}
+                />
               </div>
             </div>
           </section>
@@ -2961,7 +3212,196 @@ function SettingsPage(props: {
           </section>
         </div>
       )}
+      {props.activeTab !== 'governance' && (
+        <div className={`settings-save-bar ${props.settingsDirty ? 'dirty' : ''}`}>
+          <div className="settings-save-status">
+            {props.settingsDirty ? (
+              <>
+                <span className="unsaved-pill">Unsaved changes</span>
+                <span>Save settings so uploads and persistence reflect your updates.</span>
+              </>
+            ) : (
+              <span>
+                Settings persisted · Format: <b>{props.autoConvertFormat.toUpperCase()}</b> · Quality:{' '}
+                <b>{props.lossless ? 'Lossless' : `${props.compressionQuality}%`}</b> · Max:{' '}
+                <b>{props.maxWidth}×{props.maxHeight}px</b>
+              </span>
+            )}
+          </div>
+          <div className="settings-save-actions">
+            {props.imageCount > 0 && props.activeTab === 'optimization' && (
+              <button
+                type="button"
+                className="button button-light"
+                disabled={props.saving}
+                onClick={props.saveAndReoptimize}
+              >
+                <RefreshCw size={14} /> Save & convert {props.imageCount} existing image{props.imageCount === 1 ? '' : 's'}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`button ${props.settingsDirty ? 'button-accent' : 'button-dark'}`}
+              disabled={props.saving}
+              onClick={props.saveSettings}
+            >
+              {props.saving ? 'Saving…' : 'Save changes'}
+            </button>
+          </div>
+        </div>
+      )}
     </>
+  )
+}
+
+function ImagePreviewModal({
+  image,
+  close,
+  copyText,
+  onDelete,
+}: {
+  image: ImageRecord
+  close: () => void
+  copyText: (value: string, message: string) => void
+  onDelete: (image: ImageRecord) => Promise<void> | void
+}) {
+  const [selectedVariant, setSelectedVariant] = useState<'original' | 'thumb' | 'medium' | 'large'>('original')
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !deleting) close()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [close, deleting])
+
+  const activeVariantObj =
+    selectedVariant === 'original' ? null : image.variants?.find((v) => v.name === selectedVariant) ?? null
+  const displayUrl = activeVariantObj ? activeVariantObj.url : image.url
+  const displayWidth = activeVariantObj ? activeVariantObj.width : image.width
+  const displayHeight = activeVariantObj ? activeVariantObj.height : image.height
+  const displaySize = activeVariantObj ? activeVariantObj.size_bytes : image.size_bytes
+  const displayType = activeVariantObj ? activeVariantObj.content_type : image.content_type
+  const downloadUrl = `${displayUrl}${displayUrl.includes('?') ? '&' : '?'}download=1`
+
+  const handleDeleteClick = async () => {
+    if (!confirmingDelete) {
+      setConfirmingDelete(true)
+      return
+    }
+    setDeleting(true)
+    try {
+      await onDelete(image)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  return (
+    <div
+      className="modal-backdrop centered"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !deleting) close()
+      }}
+    >
+      <section className="image-preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-image-title">
+        <div className="image-preview-stage">
+          <img src={displayUrl} alt={image.title || image.filename} />
+        </div>
+        <div className="image-preview-sidebar">
+          <div className="drawer-header">
+            <div>
+              <div className="eyebrow">Asset preview</div>
+              <h2 id="preview-image-title" className="preview-modal-title">
+                {image.filename}
+              </h2>
+            </div>
+            <button type="button" className="icon-button" aria-label="Close image preview" onClick={close} disabled={deleting}>
+              <X size={18} />
+            </button>
+          </div>
+
+          {image.variants && image.variants.length > 0 && (
+            <div className="preview-variants" role="group" aria-label="Image variant selector">
+              <button
+                type="button"
+                className={`preview-variant-btn ${selectedVariant === 'original' ? 'active' : ''}`}
+                onClick={() => setSelectedVariant('original')}
+              >
+                Original
+              </button>
+              {image.variants.map((variant) => (
+                <button
+                  key={variant.name}
+                  type="button"
+                  className={`preview-variant-btn ${selectedVariant === variant.name ? 'active' : ''}`}
+                  onClick={() => setSelectedVariant(variant.name)}
+                >
+                  {variant.name} ({variant.width}w)
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="image-preview-meta">
+            <div className="preview-meta-row">
+              <span>Format</span>
+              <strong>{displayType}</strong>
+            </div>
+            <div className="preview-meta-row">
+              <span>Dimensions</span>
+              <strong>{displayWidth && displayHeight ? `${displayWidth} × ${displayHeight} px` : '—'}</strong>
+            </div>
+            <div className="preview-meta-row">
+              <span>Optimized size</span>
+              <strong className="accent">{formatBytes(displaySize)}</strong>
+            </div>
+            {image.original_size_bytes ? (
+              <div className="preview-meta-row">
+                <span>Original size</span>
+                <strong>
+                  {formatBytes(image.original_size_bytes)}
+                  {image.savings_pct && image.savings_pct > 0 ? ` (-${image.savings_pct}%)` : ''}
+                </strong>
+              </div>
+            ) : null}
+            <div className="preview-meta-row">
+              <span>Metadata</span>
+              <strong>{image.exif_stripped ? 'EXIF stripped' : 'EXIF preserved'}</strong>
+            </div>
+            <div className="preview-meta-row">
+              <span>Uploaded</span>
+              <strong>{formatDate(image.created_at)}</strong>
+            </div>
+          </div>
+
+          <div className="preview-actions">
+            <button
+              type="button"
+              className="button button-accent button-full"
+              onClick={() => void copyText(displayUrl, 'Delivery URL copied.')}
+            >
+              <Copy size={14} /> Copy delivery URL
+            </button>
+            <a className="button button-light button-full" href={downloadUrl} download={image.filename}>
+              <Download size={14} /> Download file
+            </a>
+            <button
+              type="button"
+              className="button button-danger button-full"
+              disabled={deleting}
+              onClick={() => void handleDeleteClick()}
+            >
+              <Trash2 size={14} />{' '}
+              {deleting ? 'Deleting…' : confirmingDelete ? 'Confirm permanent delete' : 'Delete image'}
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
   )
 }
 
@@ -2971,6 +3411,9 @@ function UploadModal({
   uploadDescription,
   maxUploadBytes,
   autoConvertFormat,
+  compressionQuality,
+  maxWidth,
+  maxHeight,
   stripExif,
   allowedExtensions,
   setUploadTitle,
@@ -2985,6 +3428,9 @@ function UploadModal({
   uploadDescription: string
   maxUploadBytes: number
   autoConvertFormat: string
+  compressionQuality: number
+  maxWidth: number
+  maxHeight: number
   stripExif: boolean
   allowedExtensions: string[]
   setUploadTitle: (value: string) => void
@@ -3064,7 +3510,8 @@ function UploadModal({
           <div>
             <strong>Optimization pipeline active</strong>
             <span>
-              Target format: {autoConvertFormat.toUpperCase()} · {stripExif ? 'EXIF stripped' : 'EXIF preserved'}
+              Format: {autoConvertFormat.toUpperCase()} · Quality: {compressionQuality}% · Max: {maxWidth}×{maxHeight}px ·{' '}
+              {stripExif ? 'EXIF stripped' : 'EXIF preserved'}
             </span>
           </div>
         </div>
@@ -3072,7 +3519,7 @@ function UploadModal({
           <button className="button button-light" disabled={saving} onClick={close}>
             Cancel
           </button>
-          <button className="button button-dark" disabled={saving || !hasFiles} onClick={submitUpload}>
+          <button className="button button-accent" disabled={saving || !hasFiles} onClick={submitUpload}>
             <Upload size={16} /> {saving ? 'Optimizing…' : `Upload ${selectedFiles.length || ''} image${selectedFiles.length === 1 ? '' : 's'}`}
           </button>
         </div>

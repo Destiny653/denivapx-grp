@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { NextResponse, type NextRequest } from 'next/server'
 
-import { getStore, setSessionCookie, verifyPassword } from '@/lib/server-store'
+import { getStore, saveStoreState, setSessionCookie, verifyPassword } from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
   let body: { email?: unknown; password?: unknown }
@@ -32,6 +32,7 @@ export async function POST(request: NextRequest) {
     userId: user.id,
     createdAt: new Date().toISOString(),
   })
+  saveStoreState()
 
   const response = NextResponse.json({ ok: true })
   setSessionCookie(request, response, sessionId)

@@ -12,11 +12,13 @@ import {
   incrementWriteOp,
   recordRequestEvent,
   requireApiKey,
+  saveStoreState,
   sha256Hex,
   slugify,
   syncStorageTimeWeight,
   toImageResponse,
   validateUploadFile,
+  writeImageBlobs,
 } from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
@@ -89,6 +91,8 @@ export async function POST(request: NextRequest) {
     id,
     organization_id: auth.organizationId,
     filename: displayFilename,
+    original_filename: validated.filename,
+    original_content_type: validated.contentType,
     title,
     description,
     size_bytes: processed.optimizedSizeBytes,
@@ -100,6 +104,7 @@ export async function POST(request: NextRequest) {
     etag: `"${sha256Hex(`${id}:${processed.optimizedSizeBytes}:${processed.contentType}`).slice(0, 24)}"`,
     created_at: new Date().toISOString(),
     data: processed.bytes,
+    sourceData: validated.bytes,
     variants: processed.variants.map((v) => ({
       name: v.name,
       width: v.width,
@@ -110,6 +115,7 @@ export async function POST(request: NextRequest) {
     })),
   }
   store.images.set(record.id, record)
+  writeImageBlobs(record)
   incrementWriteOp(org.id, 'upload', 1)
 
   void dispatchWebhook(org, 'image.uploaded', { image_id: record.id, filename: record.filename })
@@ -118,6 +124,7 @@ export async function POST(request: NextRequest) {
   }
 
   recordRequestEvent(auth.organizationId, 'POST', '/v1/images', 201, performance.now() - startedAt)
+  saveStoreState()
   return NextResponse.json(toImageResponse(record, getRequestOrigin(request), org), { status: 201 })
 }
 

@@ -2,11 +2,13 @@ import { NextResponse, type NextRequest } from 'next/server'
 
 import {
   appendAuditLog,
+  deleteImageBlobs,
   dispatchWebhook,
   getAuthenticatedUser,
   getStore,
   getWorkspace,
   recordRequestEvent,
+  saveStoreState,
   syncStorageTimeWeight,
   verifySameOrigin,
 } from '@/lib/server-store'
@@ -44,6 +46,7 @@ export async function DELETE(
 
   syncStorageTimeWeight(org.id)
   store.images.delete(imageId)
+  deleteImageBlobs(imageId)
 
   appendAuditLog(org.id, user, 'image.deleted', `Deleted image "${image.filename}" (${image.id})`)
   void dispatchWebhook(org, 'image.deleted', { image_id: image.id, filename: image.filename })
@@ -54,6 +57,7 @@ export async function DELETE(
     204,
     performance.now() - startedAt,
   )
+  saveStoreState()
 
   return new NextResponse(null, { status: 204 })
 }

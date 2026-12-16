@@ -8,6 +8,7 @@ import {
   getWorkspace,
   organizationUsedBytes,
   recordRequestEvent,
+  saveStoreState,
   serializeWorkspaceSettings,
   sha256Hex,
   validateExternalHttpUrl,
@@ -125,16 +126,16 @@ export async function PATCH(request: NextRequest) {
 
   if (body.max_width !== undefined) {
     const val = Number(body.max_width)
-    if (!Number.isFinite(val) || val < 256 || val > 8192) {
-      return NextResponse.json({ detail: 'Max width must be between 256 and 8192 px' }, { status: 422 })
+    if (!Number.isFinite(val) || val < 64 || val > 8192) {
+      return NextResponse.json({ detail: 'Max width must be between 64 and 8192 px' }, { status: 422 })
     }
     org.max_width = Math.round(val)
   }
 
   if (body.max_height !== undefined) {
     const val = Number(body.max_height)
-    if (!Number.isFinite(val) || val < 256 || val > 8192) {
-      return NextResponse.json({ detail: 'Max height must be between 256 and 8192 px' }, { status: 422 })
+    if (!Number.isFinite(val) || val < 64 || val > 8192) {
+      return NextResponse.json({ detail: 'Max height must be between 64 and 8192 px' }, { status: 422 })
     }
     org.max_height = Math.round(val)
   }
@@ -305,6 +306,7 @@ export async function PATCH(request: NextRequest) {
 
   const config = getConfig()
   recordRequestEvent(org.id, 'PATCH', '/v1/dashboard/settings', 200, performance.now() - startedAt)
+  saveStoreState()
 
   return NextResponse.json({
     ...serializeWorkspaceSettings(org),

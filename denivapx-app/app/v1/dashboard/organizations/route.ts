@@ -9,6 +9,7 @@ import {
   getStore,
   organizationSummary,
   recordRequestEvent,
+  saveStoreState,
   slugify,
   verifySameOrigin,
 } from '@/lib/server-store'
@@ -52,6 +53,7 @@ export async function POST(request: NextRequest) {
 
   appendAuditLog(org.id, user, 'workspace.created', `Created organization "${org.name}"`)
   recordRequestEvent(org.id, 'POST', '/v1/dashboard/organizations', 201, performance.now() - startedAt)
+  saveStoreState()
 
   return NextResponse.json(
     {

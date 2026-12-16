@@ -1,4 +1,4 @@
-import sharp, { type Metadata, type Sharp } from 'sharp'
+import sharp, { type Metadata, type OutputInfo, type Sharp } from 'sharp'
 
 export type ImageOptimizationOptions = {
   auto_convert_format: 'original' | 'webp' | 'avif' | 'jpeg' | 'png'
@@ -43,15 +43,40 @@ function replaceExtension(filename: string, ext: string): string {
   return `${base}.${ext}`
 }
 
+function inferFormatFromFilenameOrType(
+  sourceFormat: string | undefined,
+  contentType: string,
+  filename: string,
+): string {
+  if (sourceFormat) return sourceFormat.toLowerCase()
+  const lowerType = contentType.toLowerCase()
+  if (lowerType.includes('webp')) return 'webp'
+  if (lowerType.includes('avif') || lowerType.includes('heif')) return 'avif'
+  if (lowerType.includes('png')) return 'png'
+  if (lowerType.includes('gif')) return 'gif'
+  if (lowerType.includes('jpeg') || lowerType.includes('jpg')) return 'jpeg'
+  const ext = filename.split('.').pop()?.toLowerCase() || ''
+  if (ext === 'webp' || ext === 'avif' || ext === 'png' || ext === 'gif' || ext === 'jpeg' || ext === 'jpg') {
+    return ext
+  }
+  return 'jpeg'
+}
+
 function resolveTargetFormat(
   requested: ImageOptimizationOptions['auto_convert_format'],
   sourceFormat: string | undefined,
+  contentType: string,
+  filename: string,
 ): { format: 'webp' | 'avif' | 'jpeg' | 'png' | 'gif'; ext: string; contentType: string } {
-  const normalized = requested === 'original' ? (sourceFormat || 'jpeg') : requested
+  const normalized =
+    requested === 'original'
+      ? inferFormatFromFilenameOrType(sourceFormat, contentType, filename)
+      : requested
   switch (normalized) {
     case 'webp':
       return { format: 'webp', ext: 'webp', contentType: 'image/webp' }
     case 'avif':
+    case 'heif':
       return { format: 'avif', ext: 'avif', contentType: 'image/avif' }
     case 'png':
       return { format: 'png', ext: 'png', contentType: 'image/png' }
@@ -69,19 +94,37 @@ function applyFormat(
   format: 'webp' | 'avif' | 'jpeg' | 'png' | 'gif',
   quality: number,
   lossless: boolean,
+  hasAlpha: boolean,
+  isVariant = false,
 ): Sharp {
   switch (format) {
     case 'webp':
-      return pipeline.webp({ quality, lossless })
+      return pipeline.webp({
+        quality,
+        lossless,
+        effort: isVariant ? 2 : 4,
+        smartSubsample: !lossless,
+      })
     case 'avif':
-      return pipeline.avif({ quality, lossless })
+      return pipeline.avif({
+        quality,
+        lossless,
+        effort: isVariant ? 1 : 2,
+      })
     case 'png':
-      return pipeline.png({ quality: lossless ? 100 : quality, compressionLevel: 9 })
+      return pipeline.png({
+        compressionLevel: 9,
+        palette: !lossless,
+        quality: lossless ? 100 : quality,
+        effort: isVariant ? 4 : 8,
+      })
     case 'gif':
       return pipeline.gif()
     case 'jpeg':
-    default:
-      return pipeline.jpeg({ quality, mozjpeg: true })
+    default: {
+      const prepped = hasAlpha ? pipeline.flatten({ background: '#ffffff' }) : pipeline
+      return prepped.jpeg({ quality, mozjpeg: true })
+    }
   }
 }
 
@@ -96,7 +139,7 @@ export async function processImageUpload(
 
   let metadata: Metadata
   try {
-    metadata = await sharp(inputBytes, { failOn: 'error' }).metadata()
+    metadata = await sharp(inputBytes, { failOn: 'none' }).metadata()
   } catch {
     return {
       filename: originalFilename,
@@ -111,51 +154,83 @@ export async function processImageUpload(
     }
   }
 
-  const target = resolveTargetFormat(options.auto_convert_format, metadata.format)
+  const target = resolveTargetFormat(
+    options.auto_convert_format,
+    metadata.format,
+    originalContentType,
+    originalFilename,
+  )
 
-  let pipeline = sharp(inputBytes, { animated: target.format === 'gif' })
-  if (options.strip_exif) {
-    pipeline = pipeline.rotate()
-  } else {
-    pipeline = pipeline.keepMetadata()
-  }
-
-  const maxW = Math.max(64, Math.round(options.max_width))
-  const maxH = Math.max(64, Math.round(options.max_height))
-  if ((metadata.width && metadata.width > maxW) || (metadata.height && metadata.height > maxH)) {
-    pipeline = pipeline.resize({
-      width: maxW,
-      height: maxH,
-      fit: 'inside',
-      withoutEnlargement: true,
+  const runEncode = async (preserveMeta: boolean) => {
+    let pipeline = sharp(inputBytes, {
+      failOn: 'none',
+      animated: target.format === 'gif' || (target.format === 'webp' && (metadata.pages ?? 1) > 1),
     })
+
+    if (target.format !== 'gif') {
+      pipeline = pipeline.toColorspace('srgb')
+    }
+
+    if (options.strip_exif || !preserveMeta) {
+      pipeline = pipeline.rotate()
+    } else {
+      pipeline = pipeline.keepMetadata()
+    }
+
+    const maxW = Math.max(64, Math.round(options.max_width))
+    const maxH = Math.max(64, Math.round(options.max_height))
+    if ((metadata.width && metadata.width > maxW) || (metadata.height && metadata.height > maxH)) {
+      pipeline = pipeline.resize({
+        width: maxW,
+        height: maxH,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+    }
+
+    pipeline = applyFormat(pipeline, target.format, quality, options.lossless, Boolean(metadata.hasAlpha), false)
+    return pipeline.toBuffer({ resolveWithObject: true })
   }
 
-  pipeline = applyFormat(pipeline, target.format, quality, options.lossless)
-  const { data: optimizedBuffer, info } = await pipeline.toBuffer({ resolveWithObject: true })
+  let optimizedBuffer: Buffer
+  let info: OutputInfo
+  try {
+    const res = await runEncode(!options.strip_exif)
+    optimizedBuffer = res.data
+    info = res.info
+  } catch {
+    // Fallback without preserving incompatible metadata chunks across formats
+    const res = await runEncode(false)
+    optimizedBuffer = res.data
+    info = res.info
+  }
 
   const variants: ProcessedVariant[] = []
   if (options.generate_variants && target.format !== 'gif') {
     for (const variant of VARIANT_TARGETS) {
       if (info.width <= variant.maxWidth && variant.name !== 'thumb') continue
-      let varPipe = sharp(optimizedBuffer).resize({
-        width: variant.maxWidth,
-        fit: 'inside',
-        withoutEnlargement: true,
-      })
-      if (!options.strip_exif) {
-        varPipe = varPipe.keepMetadata()
+      try {
+        let varPipe = sharp(optimizedBuffer, { failOn: 'none' }).resize({
+          width: variant.maxWidth,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        if (!options.strip_exif) {
+          varPipe = varPipe.keepMetadata()
+        }
+        varPipe = applyFormat(varPipe, target.format, quality, options.lossless, Boolean(metadata.hasAlpha), true)
+        const { data: varBuf, info: varInfo } = await varPipe.toBuffer({ resolveWithObject: true })
+        variants.push({
+          name: variant.name,
+          width: varInfo.width,
+          height: varInfo.height,
+          size_bytes: varBuf.byteLength,
+          content_type: target.contentType,
+          bytes: new Uint8Array(varBuf),
+        })
+      } catch {
+        // Skip failed variant while preserving main optimized asset
       }
-      varPipe = applyFormat(varPipe, target.format, quality, options.lossless)
-      const { data: varBuf, info: varInfo } = await varPipe.toBuffer({ resolveWithObject: true })
-      variants.push({
-        name: variant.name,
-        width: varInfo.width,
-        height: varInfo.height,
-        size_bytes: varBuf.byteLength,
-        content_type: target.contentType,
-        bytes: new Uint8Array(varBuf),
-      })
     }
   }
 

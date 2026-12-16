@@ -1,10 +1,12 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
 import {
+  deleteImageBlobs,
   dispatchWebhook,
   getStore,
   recordRequestEvent,
   requireApiKey,
+  saveStoreState,
   syncStorageTimeWeight,
 } from '@/lib/server-store'
 
@@ -29,11 +31,13 @@ export async function DELETE(
   const org = store.organizations.get(auth.organizationId)
   syncStorageTimeWeight(auth.organizationId)
   store.images.delete(imageId)
+  deleteImageBlobs(imageId)
 
   if (org) {
     void dispatchWebhook(org, 'image.deleted', { image_id: image.id, filename: image.filename })
   }
 
   recordRequestEvent(auth.organizationId, 'DELETE', `/v1/images/${imageId}`, 204, performance.now() - startedAt)
+  saveStoreState()
   return new NextResponse(null, { status: 204 })
 }

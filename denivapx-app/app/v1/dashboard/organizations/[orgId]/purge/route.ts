@@ -2,11 +2,13 @@ import { NextResponse, type NextRequest } from 'next/server'
 
 import {
   appendAuditLog,
+  deleteImageBlobs,
   dispatchWebhook,
   getAuthenticatedUser,
   getStore,
   getWorkspace,
   recordRequestEvent,
+  saveStoreState,
   syncStorageTimeWeight,
   verifySameOrigin,
 } from '@/lib/server-store'
@@ -52,6 +54,7 @@ export async function POST(
   for (const [imageId, img] of store.images.entries()) {
     if (img.organization_id === org.id) {
       store.images.delete(imageId)
+      deleteImageBlobs(imageId)
       purgedCount += 1
     }
   }
@@ -61,6 +64,7 @@ export async function POST(
   })
   void dispatchWebhook(org, 'image.deleted', { purged_count: purgedCount, reason: 'workspace_purge' })
   recordRequestEvent(org.id, 'POST', `/v1/dashboard/organizations/${orgId}/purge`, 200, performance.now() - startedAt)
+  saveStoreState()
 
   return NextResponse.json({ purged_count: purgedCount })
 }

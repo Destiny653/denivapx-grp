@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 
 import {
   getAuthenticatedUser,
+  getImageDeliveryBytes,
   getRequestOrigin,
   getStore,
   incrementEdgeCacheHit,
@@ -109,10 +110,16 @@ async function handleDelivery(
     )
   }
 
-  const payloadBytes = variant ? variant.data : image.data
+  const payloadBytes = getImageDeliveryBytes(image, variant ? variant.name : null)
   const contentType = variant ? variant.content_type : image.content_type
   const contentLength = variant ? variant.size_bytes : image.size_bytes
   const etag = variant ? `"${image.etag.replace(/"/g, '')}-${variant.name}"` : image.etag
+
+  const downloadMode = request.nextUrl.searchParams.get('download') === '1'
+  const baseFilename = variant
+    ? image.filename.replace(/(\.[^.]+)$/, `-${variant.name}$1`)
+    : image.filename
+  const safeFilename = baseFilename.replace(/["\\\r\n]/g, '_')
 
   const ttl = org ? org.cache_control_ttl_seconds : 86400
   const cacheControl = org?.require_signed_urls
@@ -122,6 +129,7 @@ async function handleDelivery(
   const headers: Record<string, string> = {
     'Content-Type': contentType || 'application/octet-stream',
     'Content-Length': String(contentLength),
+    'Content-Disposition': `${downloadMode ? 'attachment' : 'inline'}; filename="${safeFilename}"`,
     'Cache-Control': cacheControl,
     ETag: etag,
     Vary: 'Origin',

@@ -13,12 +13,14 @@ import {
   getWorkspace,
   incrementWriteOp,
   recordRequestEvent,
+  saveStoreState,
   sha256Hex,
   slugify,
   syncStorageTimeWeight,
   toImageResponse,
   validateUploadFile,
   verifySameOrigin,
+  writeImageBlobs,
 } from '@/lib/server-store'
 
 export async function POST(request: NextRequest) {
@@ -81,11 +83,17 @@ export async function POST(request: NextRequest) {
       strip_exif: org.strip_exif,
       generate_variants: org.generate_variants,
     })
-    processedItems.push(processed)
+    processedItems.push({
+      processed,
+      originalFilename: validated.filename,
+      originalContentType: validated.contentType,
+      sourceBytes: validated.bytes,
+    })
   }
 
   const incomingBytes = processedItems.reduce(
-    (sum, item) => sum + item.bytes.byteLength + item.variants.reduce((vSum, v) => vSum + v.size_bytes, 0),
+    (sum, entry) =>
+      sum + entry.processed.bytes.byteLength + entry.processed.variants.reduce((vSum, v) => vSum + v.size_bytes, 0),
     0,
   )
 
@@ -98,7 +106,8 @@ export async function POST(request: NextRequest) {
   syncStorageTimeWeight(org.id)
   const store = getStore()
   const origin = getRequestOrigin(request)
-  const created = processedItems.map((item) => {
+  const created = processedItems.map((entry) => {
+    const item = entry.processed
     const id = crypto.randomUUID()
     const extDot = item.filename.lastIndexOf('.')
     const ext = extDot > 0 ? item.filename.slice(extDot) : ''
@@ -113,6 +122,8 @@ export async function POST(request: NextRequest) {
       id,
       organization_id: org.id,
       filename: displayFilename,
+      original_filename: entry.originalFilename,
+      original_content_type: entry.originalContentType,
       title,
       description,
       size_bytes: item.optimizedSizeBytes,
@@ -124,6 +135,7 @@ export async function POST(request: NextRequest) {
       etag: `"${sha256Hex(`${id}:${item.optimizedSizeBytes}:${item.contentType}`).slice(0, 24)}"`,
       created_at: new Date().toISOString(),
       data: item.bytes,
+      sourceData: entry.sourceBytes,
       variants: item.variants.map((v) => ({
         name: v.name,
         width: v.width,
@@ -134,6 +146,7 @@ export async function POST(request: NextRequest) {
       })),
     }
     store.images.set(record.id, record)
+    writeImageBlobs(record)
     incrementWriteOp(org.id, 'upload', 1)
     return toImageResponse(record, origin, org)
   })
@@ -156,5 +169,6 @@ export async function POST(request: NextRequest) {
   }
 
   recordRequestEvent(org.id, 'POST', '/v1/dashboard/images', 201, performance.now() - startedAt)
+  saveStoreState()
   return NextResponse.json(created, { status: 201 })
 }

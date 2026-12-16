@@ -1,4 +1,7 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import type { NextRequest, NextResponse } from 'next/server'
 
 export type UserRole = 'admin' | 'organization'
@@ -94,6 +97,8 @@ export type StoredImageRecord = {
   id: string
   organization_id: string
   filename: string
+  original_filename?: string
+  original_content_type?: string
   title: string | null
   description: string | null
   size_bytes: number
@@ -105,6 +110,7 @@ export type StoredImageRecord = {
   etag: string
   created_at: string
   data: Uint8Array
+  sourceData?: Uint8Array
   variants: StoredImageVariant[]
 }
 
@@ -163,10 +169,243 @@ export type DenivapxStore = {
   webhookDeliveries: WebhookDeliveryRecord[]
   signingSecret: string
   nextEventId: number
+  lastHydratedMtimeMs?: number
+}
+
+type PersistedImageMeta = Omit<StoredImageRecord, 'data' | 'sourceData' | 'variants'> & {
+  variants: Array<Omit<StoredImageVariant, 'data'>>
+}
+
+type PersistedStorePayload = {
+  users: Array<[string, UserRecord]>
+  usersByEmail: Array<[string, string]>
+  sessions: Array<[string, SessionRecord]>
+  organizations: Array<[string, OrganizationRecord]>
+  apiKeys: Array<[string, ApiKeyRecord]>
+  images: Array<[string, PersistedImageMeta]>
+  requestEvents: RequestEventRecord[]
+  metering: Array<[string, MonthlyMeteringRecord]>
+  auditLogs: AuditLogRecord[]
+  webhookDeliveries: WebhookDeliveryRecord[]
+  signingSecret: string
+  nextEventId: number
 }
 
 const globalForStore = globalThis as unknown as {
   __denivapxStore?: DenivapxStore
+  __denivapxDataDir?: string
+}
+
+function resolveDataDir(): string {
+  if (globalForStore.__denivapxDataDir) return globalForStore.__denivapxDataDir
+  const candidates = [
+    process.env.DVX_DATA_DIR?.trim(),
+    path.join(process.cwd(), '.dvx-data'),
+    path.join(os.tmpdir(), 'dvx-data'),
+  ].filter((item): item is string => Boolean(item))
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(path.join(dir, 'blobs'), { recursive: true })
+      const probe = path.join(dir, '.write-check')
+      fs.writeFileSync(probe, 'ok')
+      fs.unlinkSync(probe)
+      globalForStore.__denivapxDataDir = dir
+      return dir
+    } catch {
+      // Try next candidate
+    }
+  }
+  const fallback = path.join(os.tmpdir(), 'dvx-data')
+  globalForStore.__denivapxDataDir = fallback
+  return fallback
+}
+
+function storeFilePath(): string {
+  return path.join(resolveDataDir(), 'store.json')
+}
+
+function imageBlobDir(imageId: string): string {
+  const safeId = imageId.replace(/[^a-zA-Z0-9_-]/g, '_')
+  return path.join(resolveDataDir(), 'blobs', safeId)
+}
+
+function readBlobSafe(filePath: string): Uint8Array | undefined {
+  try {
+    if (fs.existsSync(filePath)) {
+      return new Uint8Array(fs.readFileSync(filePath))
+    }
+  } catch {
+    // Ignore missing blob
+  }
+  return undefined
+}
+
+export function writeImageBlobs(image: StoredImageRecord) {
+  try {
+    const dir = imageBlobDir(image.id)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'original'), image.data)
+    if (image.sourceData && image.sourceData.byteLength > 0) {
+      fs.writeFileSync(path.join(dir, 'source'), image.sourceData)
+    }
+    for (const variant of image.variants) {
+      fs.writeFileSync(path.join(dir, variant.name), variant.data)
+    }
+  } catch {
+    // Ignore disk write failure in read-only environments
+  }
+}
+
+export function deleteImageBlobs(imageId: string) {
+  try {
+    fs.rmSync(imageBlobDir(imageId), { recursive: true, force: true })
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export function getImageDeliveryBytes(image: StoredImageRecord, variantName?: 'thumb' | 'medium' | 'large' | null): Uint8Array {
+  if (variantName) {
+    const variant = image.variants.find((v) => v.name === variantName)
+    if (!variant) return new Uint8Array(0)
+    if (variant.data && variant.data.byteLength > 0) return variant.data
+    const loaded = readBlobSafe(path.join(imageBlobDir(image.id), variantName))
+    if (loaded) {
+      variant.data = loaded
+      return loaded
+    }
+    return new Uint8Array(0)
+  }
+  if (image.data && image.data.byteLength > 0) return image.data
+  const loaded = readBlobSafe(path.join(imageBlobDir(image.id), 'original'))
+  if (loaded) {
+    image.data = loaded
+    return loaded
+  }
+  return new Uint8Array(0)
+}
+
+export function getImageSourceBytes(image: StoredImageRecord): Uint8Array {
+  if (image.sourceData && image.sourceData.byteLength > 0) return image.sourceData
+  const fromDisk = readBlobSafe(path.join(imageBlobDir(image.id), 'source'))
+  if (fromDisk && fromDisk.byteLength > 0) {
+    image.sourceData = fromDisk
+    return fromDisk
+  }
+  return getImageDeliveryBytes(image, null)
+}
+
+function hydrateStoreFromDisk(target: DenivapxStore) {
+  const filePath = storeFilePath()
+  try {
+    if (!fs.existsSync(filePath)) return
+    const stat = fs.statSync(filePath)
+    if (target.lastHydratedMtimeMs !== undefined && stat.mtimeMs <= target.lastHydratedMtimeMs) {
+      return
+    }
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as PersistedStorePayload
+    target.users = new Map(parsed.users || [])
+    target.usersByEmail = new Map(parsed.usersByEmail || [])
+    target.sessions = new Map(parsed.sessions || [])
+    target.organizations = new Map(
+      (parsed.organizations || []).map(([id, org]) => [id, { ...defaultWorkspacePolicy(), ...org }]),
+    )
+    target.apiKeys = new Map(parsed.apiKeys || [])
+
+    const existingImages = target.images
+    const nextImages = new Map<string, StoredImageRecord>()
+    for (const [id, meta] of parsed.images || []) {
+      const prev = existingImages.get(id)
+      const data =
+        (prev?.data && prev.data.byteLength > 0 ? prev.data : undefined) ??
+        readBlobSafe(path.join(imageBlobDir(id), 'original')) ??
+        new Uint8Array(0)
+      const sourceData =
+        (prev?.sourceData && prev.sourceData.byteLength > 0 ? prev.sourceData : undefined) ??
+        readBlobSafe(path.join(imageBlobDir(id), 'source'))
+      const variants: StoredImageVariant[] = (meta.variants || []).map((v) => {
+        const prevVar = prev?.variants.find((pv) => pv.name === v.name)
+        const vData =
+          (prevVar?.data && prevVar.data.byteLength > 0 ? prevVar.data : undefined) ??
+          readBlobSafe(path.join(imageBlobDir(id), v.name)) ??
+          new Uint8Array(0)
+        return { ...v, data: vData }
+      })
+      nextImages.set(id, {
+        ...meta,
+        data,
+        sourceData,
+        variants,
+      })
+    }
+    target.images = nextImages
+    target.requestEvents = parsed.requestEvents || []
+    target.metering = new Map(parsed.metering || [])
+    target.auditLogs = parsed.auditLogs || []
+    target.webhookDeliveries = parsed.webhookDeliveries || []
+    if (parsed.signingSecret) target.signingSecret = parsed.signingSecret
+    if (typeof parsed.nextEventId === 'number') target.nextEventId = parsed.nextEventId
+    target.lastHydratedMtimeMs = stat.mtimeMs
+  } catch {
+    // Keep existing in-memory store if disk payload is absent/corrupt
+  }
+}
+
+export function saveStoreState() {
+  const store = globalForStore.__denivapxStore
+  if (!store) return
+  const filePath = storeFilePath()
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const payload: PersistedStorePayload = {
+      users: Array.from(store.users.entries()),
+      usersByEmail: Array.from(store.usersByEmail.entries()),
+      sessions: Array.from(store.sessions.entries()),
+      organizations: Array.from(store.organizations.entries()),
+      apiKeys: Array.from(store.apiKeys.entries()),
+      images: Array.from(store.images.entries()).map(([id, img]) => [
+        id,
+        {
+          id: img.id,
+          organization_id: img.organization_id,
+          filename: img.filename,
+          original_filename: img.original_filename,
+          original_content_type: img.original_content_type,
+          title: img.title,
+          description: img.description,
+          size_bytes: img.size_bytes,
+          original_size_bytes: img.original_size_bytes,
+          width: img.width,
+          height: img.height,
+          exif_stripped: img.exif_stripped,
+          content_type: img.content_type,
+          etag: img.etag,
+          created_at: img.created_at,
+          variants: img.variants.map((v) => ({
+            name: v.name,
+            width: v.width,
+            height: v.height,
+            size_bytes: v.size_bytes,
+            content_type: v.content_type,
+          })),
+        },
+      ]),
+      requestEvents: store.requestEvents,
+      metering: Array.from(store.metering.entries()),
+      auditLogs: store.auditLogs,
+      webhookDeliveries: store.webhookDeliveries,
+      signingSecret: store.signingSecret,
+      nextEventId: store.nextEventId,
+    }
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8')
+    fs.renameSync(tmpPath, filePath)
+    store.lastHydratedMtimeMs = fs.statSync(filePath).mtimeMs
+  } catch {
+    // Ignore disk write failures in read-only environments
+  }
 }
 
 export function getStore(): DenivapxStore {
@@ -186,6 +425,7 @@ export function getStore(): DenivapxStore {
       nextEventId: 1,
     }
   }
+  hydrateStoreFromDisk(globalForStore.__denivapxStore)
   return globalForStore.__denivapxStore
 }
 
@@ -436,6 +676,7 @@ export function createApiKeyRecord(organizationId: string, name: string): { reco
     revoked_at: null,
   }
   store.apiKeys.set(record.id, record)
+  saveStoreState()
   return { record, secret }
 }
 
@@ -459,6 +700,7 @@ export function requireApiKey(request: NextRequest):
         return { ok: false, status: 403, detail: 'Organization is not active' }
       }
       record.last_used_at = new Date().toISOString()
+      saveStoreState()
       return { ok: true, organizationId: record.organization_id, keyId: record.id }
     }
   }
@@ -486,6 +728,7 @@ export function recordRequestEvent(
   if (store.requestEvents.length > 500) {
     store.requestEvents.length = 500
   }
+  saveStoreState()
 }
 
 export function appendAuditLog(
@@ -510,6 +753,7 @@ export function appendAuditLog(
   if (store.auditLogs.length > 1000) {
     store.auditLogs.length = 1000
   }
+  saveStoreState()
 }
 
 export async function dispatchWebhook(
@@ -530,6 +774,7 @@ export async function dispatchWebhook(
 
   if (!validation.ok) {
     store.webhookDeliveries.unshift({ ...deliveryBase, status: 'blocked', status_code: null })
+    saveStoreState()
     return
   }
 
@@ -574,6 +819,7 @@ export async function dispatchWebhook(
   if (store.webhookDeliveries.length > 200) {
     store.webhookDeliveries.length = 200
   }
+  saveStoreState()
 }
 
 export function currentBillingMonth(now = new Date()): string {
@@ -650,16 +896,19 @@ export function syncStorageTimeWeight(organizationId: string, nowMs = Date.now()
 export function incrementWriteOp(organizationId: string, kind: WriteOpKind, count = 1) {
   const record = syncStorageTimeWeight(organizationId)
   record.write_ops[kind] = (record.write_ops[kind] || 0) + count
+  saveStoreState()
 }
 
 export function incrementReadOp(organizationId: string, kind: ReadOpKind, count = 1) {
   const record = syncStorageTimeWeight(organizationId)
   record.read_ops[kind] = (record.read_ops[kind] || 0) + count
+  saveStoreState()
 }
 
 export function incrementEdgeCacheHit(organizationId: string) {
   const record = getOrCreateMeteringRecord(organizationId)
   record.edge_cache_hits += 1
+  saveStoreState()
 }
 
 export function computeOrganizationMetering(org: OrganizationRecord) {
@@ -732,9 +981,11 @@ export function applyRetentionSweep(org: OrganizationRecord): number {
   for (const [id, img] of store.images.entries()) {
     if (img.organization_id === org.id && Date.parse(img.created_at) < cutoff) {
       store.images.delete(id)
+      deleteImageBlobs(id)
       pruned += 1
     }
   }
+  if (pruned > 0) saveStoreState()
   return pruned
 }
 
@@ -781,9 +1032,11 @@ export function checkWriteBudgetAndQuota(
         if (currentBytes + incomingBytes <= org.storage_limit_bytes) break
         const freed = imageTotalBytes(candidate)
         store.images.delete(candidate.id)
+        deleteImageBlobs(candidate.id)
         currentBytes -= freed
         prunedCount += 1
       }
+      if (prunedCount > 0) saveStoreState()
     }
     if (currentBytes + incomingBytes > org.storage_limit_bytes) {
       return {
@@ -801,6 +1054,7 @@ export function checkWriteBudgetAndQuota(
   if (nextUtilization >= org.alert_threshold_pct && !meterRecord.threshold_alert_sent) {
     meterRecord.threshold_alert_sent = true
     thresholdReached = true
+    saveStoreState()
   }
 
   return { ok: true, prunedCount, thresholdReached }
@@ -921,6 +1175,7 @@ export function getWorkspace(
     'workspace.created',
     `Bootstrapped initial workspace "${org.name}" with ${org.storage_driver}`,
   )
+  saveStoreState()
   return { organization: org, oneTimeKey: secret }
 }
 
@@ -929,11 +1184,15 @@ export function buildDeliveryUrl(
   imageId: string,
   origin: string,
   variant: string | null = null,
+  versionTag?: string,
 ): string {
   const base = org?.custom_domain ? org.custom_domain.replace(/\/+$/, '') : origin
   const url = new URL(`${base}/v1/images/${imageId}/file`)
   if (variant) {
     url.searchParams.set('variant', variant)
+  }
+  if (versionTag) {
+    url.searchParams.set('v', versionTag.replace(/"/g, '').slice(0, 10))
   }
   if (org?.require_signed_urls) {
     const { exp, sig } = signDeliveryParams(imageId, variant, org.url_ttl_seconds)
@@ -962,14 +1221,14 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
     width: image.width,
     height: image.height,
     exif_stripped: image.exif_stripped,
-    url: buildDeliveryUrl(resolvedOrg, image.id, origin, null),
+    url: buildDeliveryUrl(resolvedOrg, image.id, origin, null, image.etag),
     variants: image.variants.map((variant) => ({
       name: variant.name,
       width: variant.width,
       height: variant.height,
       size_bytes: variant.size_bytes,
       content_type: variant.content_type,
-      url: buildDeliveryUrl(resolvedOrg, image.id, origin, variant.name),
+      url: buildDeliveryUrl(resolvedOrg, image.id, origin, variant.name, image.etag),
     })),
     created_at: image.created_at,
   }
@@ -1039,6 +1298,7 @@ export function buildDashboardPayload(
 
   let imageCount = 0
   let storageBytes = 0
+  let storageSavedBytes = 0
   let imageRows: StoredImageRecord[] = []
   let keys: ApiKeyRecord[] = []
   let settingsPayload: Record<string, unknown> | null = null
@@ -1049,6 +1309,7 @@ export function buildDashboardPayload(
       if (orgIdSet.has(img.organization_id)) {
         imageCount += 1
         storageBytes += imageTotalBytes(img)
+        storageSavedBytes += Math.max(0, (img.original_size_bytes || img.size_bytes) - img.size_bytes)
       }
     }
   } else if (selected) {
@@ -1057,6 +1318,10 @@ export function buildDashboardPayload(
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
     imageCount = selectedImages.length
     storageBytes = selectedImages.reduce((sum, img) => sum + imageTotalBytes(img), 0)
+    storageSavedBytes = selectedImages.reduce(
+      (sum, img) => sum + Math.max(0, (img.original_size_bytes || img.size_bytes) - img.size_bytes),
+      0,
+    )
     imageRows = selectedImages.slice(0, 100)
     keys = Array.from(store.apiKeys.values())
       .filter((key) => key.organization_id === selected.id)
@@ -1116,6 +1381,7 @@ export function buildDashboardPayload(
       metrics: {
         image_count: imageCount,
         storage_bytes: storageBytes,
+        storage_saved_bytes: storageSavedBytes,
         active_api_keys: activeApiKeys,
         requests_30d: requests30d,
       },

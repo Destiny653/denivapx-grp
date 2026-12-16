@@ -2,11 +2,13 @@ import { NextResponse, type NextRequest } from 'next/server'
 
 import {
   appendAuditLog,
+  deleteImageBlobs,
   getAuthenticatedUser,
   getStore,
   getWorkspace,
   organizationSummary,
   recordRequestEvent,
+  saveStoreState,
   slugify,
   verifySameOrigin,
 } from '@/lib/server-store'
@@ -61,6 +63,7 @@ export async function PATCH(
     `Updated organization profile ("${previousName}" → "${org.name}")`,
   )
   recordRequestEvent(org.id, 'PATCH', `/v1/dashboard/organizations/${orgId}`, 200, performance.now() - startedAt)
+  saveStoreState()
 
   return NextResponse.json(organizationSummary(org))
 }
@@ -105,7 +108,10 @@ export async function DELETE(
 
   const store = getStore()
   for (const [imageId, img] of store.images.entries()) {
-    if (img.organization_id === org.id) store.images.delete(imageId)
+    if (img.organization_id === org.id) {
+      store.images.delete(imageId)
+      deleteImageBlobs(imageId)
+    }
   }
   for (const [keyId, key] of store.apiKeys.entries()) {
     if (key.organization_id === org.id) store.apiKeys.delete(keyId)
@@ -114,6 +120,7 @@ export async function DELETE(
 
   appendAuditLog(org.id, user, 'workspace.deleted', `Deleted workspace "${org.name}" and all associated keys/images`)
   recordRequestEvent(org.id, 'DELETE', `/v1/dashboard/organizations/${orgId}`, 204, performance.now() - startedAt)
+  saveStoreState()
 
   return new NextResponse(null, { status: 204 })
 }

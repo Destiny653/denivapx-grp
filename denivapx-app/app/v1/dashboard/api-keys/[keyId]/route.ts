@@ -6,6 +6,7 @@ import {
   getStore,
   getWorkspace,
   recordRequestEvent,
+  saveStoreState,
   verifySameOrigin,
 } from '@/lib/server-store'
 
@@ -48,6 +49,7 @@ export async function DELETE(
     204,
     performance.now() - startedAt,
   )
+  saveStoreState()
 
   return new NextResponse(null, { status: 204 })
 }
