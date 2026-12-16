@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -10,7 +11,7 @@ from app.config.settings import Settings
 from app.models.image import ImageRecord
 from app.models.organization import OrganizationRecord
 from app.schemas.image import ImageResponse, ImageVariantResponse
-from app.services.image_processor import OptimizationOptions, process_image_bytes
+from app.services.image_processor import ON_DEMAND_VARIANT_WIDTHS, OptimizationOptions, process_image_bytes
 from app.services.storage_service import create_storage_service
 
 
@@ -58,7 +59,6 @@ class ImageService:
         options = _org_optimization_options(organization)
         processed = process_image_bytes(content, filename, content_type, options)
 
-        saved_keys: list[str] = []
         relative_path = self.storage.save(
             organization_id,
             image_id,
@@ -66,29 +66,6 @@ class ImageService:
             processed.data,
             processed.content_type,
         )
-        saved_keys.append(relative_path)
-
-        stored_variants: list[dict[str, object]] = []
-        for variant in processed.variants:
-            variant_filename = f"{variant.name}{variant.ext}"
-            variant_key = self.storage.save(
-                organization_id,
-                f"{image_id}-{variant.name}",
-                variant_filename,
-                variant.data,
-                variant.content_type,
-            )
-            saved_keys.append(variant_key)
-            stored_variants.append(
-                {
-                    "name": variant.name,
-                    "object_key": variant_key,
-                    "width": variant.width,
-                    "height": variant.height,
-                    "size_bytes": variant.size_bytes,
-                    "content_type": variant.content_type,
-                }
-            )
 
         record = ImageRecord(
             id=image_id,
@@ -102,21 +79,20 @@ class ImageService:
             width=processed.width or None,
             height=processed.height or None,
             exif_stripped=processed.exif_stripped,
-            variants_json=json.dumps(stored_variants) if stored_variants else None,
+            variants_json=None,
             content_type=processed.content_type or "application/octet-stream",
             created_at=datetime.now(timezone.utc),
         )
         db.add(record)
-        response = self._to_response(record)
+        response = self._to_response(record, organization=organization)
         try:
             db.commit()
         except SQLAlchemyError:
             db.rollback()
-            for key in saved_keys:
-                try:
-                    self.storage.delete(key)
-                except Exception:
-                    pass
+            try:
+                self.storage.delete(relative_path)
+            except Exception:
+                pass
             raise
         return response
 
@@ -191,27 +167,6 @@ class ImageService:
             )
             new_saved_keys.append(new_key)
 
-            stored_variants: list[dict[str, object]] = []
-            for variant in processed.variants:
-                variant_key = self.storage.save(
-                    organization_id,
-                    f"{record.id}-{variant.name}",
-                    f"{variant.name}{variant.ext}",
-                    variant.data,
-                    variant.content_type,
-                )
-                new_saved_keys.append(variant_key)
-                stored_variants.append(
-                    {
-                        "name": variant.name,
-                        "object_key": variant_key,
-                        "width": variant.width,
-                        "height": variant.height,
-                        "size_bytes": variant.size_bytes,
-                        "content_type": variant.content_type,
-                    }
-                )
-
             record.object_key = new_key
             record.filename = processed.filename
             record.content_type = processed.content_type or "application/octet-stream"
@@ -220,7 +175,7 @@ class ImageService:
             record.width = processed.width or None
             record.height = processed.height or None
             record.exif_stripped = processed.exif_stripped
-            record.variants_json = json.dumps(stored_variants) if stored_variants else None
+            record.variants_json = None
         elif filename is not None and filename.strip():
             record.filename = filename.strip().replace("/", "").replace("\\", "")
 
@@ -250,7 +205,7 @@ class ImageService:
                     except Exception:
                         pass
 
-        return self._to_response(record)
+        return self._to_response(record, organization=organization)
 
     def delete(self, db: Session, image_id: UUID, organization_id: str | None = None) -> bool:
         record = self.get(db, image_id, organization_id)
@@ -276,31 +231,32 @@ class ImageService:
                 pass
         return True
 
-    def _to_response(self, record: ImageRecord) -> ImageResponse:
+    def _to_response(self, record: ImageRecord, organization: OrganizationRecord | None = None) -> ImageResponse:
         base_url = self.storage.delivery_url(record.object_key, record.id)
+        api_base = self.settings.denivapx_base_url.rstrip("/") if self.settings.denivapx_base_url else ""
+        stem = Path(record.object_key).stem
+        version = stem.rsplit("-", 1)[-1] if "-" in stem else ""
+        version_qs = f"&v={version}" if version and len(version) <= 16 else ""
+
         variants: list[ImageVariantResponse] = []
-        for item in parse_stored_variants(record.variants_json):
-            if not isinstance(item, dict):
-                continue
-            v_name = str(item.get("name") or "")
-            v_key = str(item.get("object_key") or "")
-            if not v_name:
-                continue
-            if self.settings.r2_configured and v_key:
-                v_url = self.storage.delivery_url(v_key, record.id)
-            else:
-                sep = "&" if "?" in base_url else "?"
-                v_url = f"{base_url}{sep}variant={v_name}"
-            variants.append(
-                ImageVariantResponse(
-                    name=v_name,
-                    width=int(item.get("width") or 0),
-                    height=int(item.get("height") or 0),
-                    size_bytes=int(item.get("size_bytes") or 0),
-                    content_type=str(item.get("content_type") or record.content_type),
-                    url=v_url,
+        variants_enabled = True if organization is None else bool(getattr(organization, "generate_variants", True))
+        if variants_enabled and record.content_type != "image/gif" and record.width and record.height:
+            for v_name, max_w in ON_DEMAND_VARIANT_WIDTHS.items():
+                if record.width <= max_w and v_name != "thumb":
+                    continue
+                v_w = min(record.width, max_w)
+                v_h = max(1, int(round(record.height * (v_w / float(record.width)))))
+                v_url = f"{api_base}/v1/images/{record.id}/file?variant={v_name}{version_qs}"
+                variants.append(
+                    ImageVariantResponse(
+                        name=v_name,
+                        width=v_w,
+                        height=v_h,
+                        size_bytes=0,
+                        content_type=record.content_type,
+                        url=v_url,
+                    )
                 )
-            )
 
         return ImageResponse(
             id=record.id,

@@ -10,8 +10,15 @@ export type ImageOptimizationOptions = {
   generate_variants: boolean
 }
 
+export type OnDemandVariantName = 'thumb' | 'medium'
+
+export const ON_DEMAND_VARIANT_WIDTHS: Record<OnDemandVariantName, number> = {
+  thumb: 320,
+  medium: 800,
+}
+
 export type ProcessedVariant = {
-  name: 'thumb' | 'medium' | 'large'
+  name: OnDemandVariantName
   width: number
   height: number
   size_bytes: number
@@ -30,12 +37,6 @@ export type ProcessedImageResult = {
   exifStripped: boolean
   variants: ProcessedVariant[]
 }
-
-const VARIANT_TARGETS: Array<{ name: 'thumb' | 'medium' | 'large'; maxWidth: number }> = [
-  { name: 'thumb', maxWidth: 320 },
-  { name: 'medium', maxWidth: 800 },
-  { name: 'large', maxWidth: 1600 },
-]
 
 function replaceExtension(filename: string, ext: string): string {
   const dot = filename.lastIndexOf('.')
@@ -217,35 +218,6 @@ export async function processImageUpload(
     }
   }
 
-  const variants: ProcessedVariant[] = []
-  if (options.generate_variants && target.format !== 'gif') {
-    for (const variant of VARIANT_TARGETS) {
-      if (info.width <= variant.maxWidth && variant.name !== 'thumb') continue
-      try {
-        let varPipe = sharp(optimizedBuffer, { failOn: 'none' }).resize({
-          width: variant.maxWidth,
-          fit: 'inside',
-          withoutEnlargement: true,
-        })
-        if (!options.strip_exif) {
-          varPipe = varPipe.keepMetadata()
-        }
-        varPipe = applyFormat(varPipe, target.format, quality, options.lossless, Boolean(metadata.hasAlpha), true)
-        const { data: varBuf, info: varInfo } = await varPipe.toBuffer({ resolveWithObject: true })
-        variants.push({
-          name: variant.name,
-          width: varInfo.width,
-          height: varInfo.height,
-          size_bytes: varBuf.byteLength,
-          content_type: target.contentType,
-          bytes: new Uint8Array(varBuf),
-        })
-      } catch {
-        // Skip failed variant while preserving main optimized asset
-      }
-    }
-  }
-
   return {
     filename: replaceExtension(originalFilename, target.ext),
     contentType: target.contentType,
@@ -255,6 +227,58 @@ export async function processImageUpload(
     originalSizeBytes,
     optimizedSizeBytes: optimizedBuffer.byteLength,
     exifStripped: options.strip_exif,
-    variants,
+    variants: [],
+  }
+}
+
+export async function generateImageVariantOnDemand(
+  primaryBytes: Uint8Array,
+  variantName: OnDemandVariantName,
+  fallbackContentType: string,
+  options?: { quality?: number; lossless?: boolean },
+): Promise<ProcessedVariant | null> {
+  const maxWidth = ON_DEMAND_VARIANT_WIDTHS[variantName]
+  if (!maxWidth || primaryBytes.byteLength === 0) return null
+
+  let metadata: Metadata
+  try {
+    metadata = await sharp(primaryBytes, { failOn: 'none' }).metadata()
+  } catch {
+    return null
+  }
+
+  if (metadata.format === 'gif') {
+    return null
+  }
+
+  const target = resolveTargetFormat(
+    'original',
+    metadata.format,
+    fallbackContentType,
+    `variant.${metadata.format || 'webp'}`,
+  )
+  const quality = Math.min(100, Math.max(1, Math.round(options?.quality ?? 82)))
+  const lossless = Boolean(options?.lossless)
+
+  try {
+    let varPipe = sharp(primaryBytes, { failOn: 'none' })
+      .toColorspace('srgb')
+      .resize({
+        width: maxWidth,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+    varPipe = applyFormat(varPipe, target.format, quality, lossless, Boolean(metadata.hasAlpha), true)
+    const { data: varBuf, info: varInfo } = await varPipe.toBuffer({ resolveWithObject: true })
+    return {
+      name: variantName,
+      width: varInfo.width,
+      height: varInfo.height,
+      size_bytes: varBuf.byteLength,
+      content_type: target.contentType,
+      bytes: new Uint8Array(varBuf),
+    }
+  } catch {
+    return null
   }
 }

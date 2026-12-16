@@ -15,7 +15,7 @@ import {
 } from '../lib/image-delivery'
 import sharp from 'sharp'
 
-import { processImageUpload } from '../lib/image-processor'
+import { generateImageVariantOnDemand, processImageUpload } from '../lib/image-processor'
 import {
   defaultWorkspacePolicy,
   type OrganizationRecord,
@@ -475,7 +475,7 @@ test('11. Concurrent requests for an uncached image coalesce into a single R2 GE
   assert.equal(stats.total_image_requests, 20)
 })
 
-test('12. Strip EXIF & GPS metadata and Generate responsive variants toggles are functional', async () => {
+test('12. Strip EXIF & GPS metadata and on-demand thumb/medium variant generation from single stored image', async () => {
   // Create a real 1800x900 JPEG containing camera EXIF metadata
   const sourceWithExif = await sharp({
     create: { width: 1800, height: 900, channels: 3, background: { r: 255, g: 111, b: 26 } },
@@ -491,8 +491,8 @@ test('12. Strip EXIF & GPS metadata and Generate responsive variants toggles are
   const srcMeta = await sharp(sourceWithExif).metadata()
   assert.ok(srcMeta.exif && srcMeta.exif.byteLength > 0, 'Test fixture must contain EXIF bytes')
 
-  // Case A: strip_exif = true, generate_variants = true
-  const strippedWithVariants = await processImageUpload(new Uint8Array(sourceWithExif), 'camera.jpg', 'image/jpeg', {
+  // Case A: strip_exif = true -> saves ONLY ONE converted image (no pre-saved variants)
+  const strippedSingle = await processImageUpload(new Uint8Array(sourceWithExif), 'camera.jpg', 'image/jpeg', {
     auto_convert_format: 'jpeg',
     compression_quality: 82,
     lossless: false,
@@ -501,19 +501,72 @@ test('12. Strip EXIF & GPS metadata and Generate responsive variants toggles are
     strip_exif: true,
     generate_variants: true,
   })
-  const strippedMeta = await sharp(strippedWithVariants.bytes).metadata()
-  assert.equal(strippedWithVariants.exifStripped, true)
+  const strippedMeta = await sharp(strippedSingle.bytes).metadata()
+  assert.equal(strippedSingle.exifStripped, true)
   assert.equal(strippedMeta.exif, undefined, 'EXIF metadata must be stripped when strip_exif is true')
-  assert.deepEqual(
-    strippedWithVariants.variants.map((v) => ({ name: v.name, width: v.width })),
-    [
-      { name: 'thumb', width: 320 },
-      { name: 'medium', width: 800 },
-      { name: 'large', width: 1600 },
-    ],
-  )
+  assert.equal(strippedSingle.variants.length, 0, 'Only one converted image should be saved on upload')
 
-  // Case B: strip_exif = false, generate_variants = false
+  // On-demand server generation from the single stored image produces thumb (320w) & medium (800w)
+  const thumb = await generateImageVariantOnDemand(strippedSingle.bytes, 'thumb', strippedSingle.contentType)
+  const medium = await generateImageVariantOnDemand(strippedSingle.bytes, 'medium', strippedSingle.contentType)
+  assert.ok(thumb)
+  assert.ok(medium)
+  assert.equal(thumb.width, 320)
+  assert.equal(medium.width, 800)
+
+  // On-demand delivery via deliverCachedImage caches thumb without storing extra copies
+  const cache = new ImageDeliveryCache()
+  const org = makeOrg()
+  const storedImg = makeImage({
+    id: 'img_ondemand',
+    data: strippedSingle.bytes,
+    content_type: strippedSingle.contentType,
+    size_bytes: strippedSingle.optimizedSizeBytes,
+    width: strippedSingle.width,
+    height: strippedSingle.height,
+    variants: [],
+  })
+  const onDemandVariant = {
+    name: 'thumb' as const,
+    width: 320,
+    height: 160,
+    size_bytes: 0,
+    content_type: storedImg.content_type,
+    data: new Uint8Array(0),
+  }
+  const firstThumb = await deliverCachedImage({
+    image: storedImg,
+    org,
+    variant: onDemandVariant,
+    hasVersionParam: true,
+    ifNoneMatch: null,
+    edgeCacheHeader: null,
+    downloadMode: false,
+    corsOrigin: '*',
+    method: 'GET',
+    cache,
+  })
+  assert.equal(firstThumb.status, 200)
+  assert.equal(firstThumb.cacheStatus, 'MISS')
+  const firstMeta = await sharp(firstThumb.body!).metadata()
+  assert.equal(firstMeta.width, 320)
+
+  const secondThumb = await deliverCachedImage({
+    image: storedImg,
+    org,
+    variant: onDemandVariant,
+    hasVersionParam: true,
+    ifNoneMatch: null,
+    edgeCacheHeader: null,
+    downloadMode: false,
+    corsOrigin: '*',
+    method: 'GET',
+    cache,
+  })
+  assert.equal(secondThumb.status, 200)
+  assert.equal(secondThumb.cacheStatus, 'HIT')
+
+  // Case B: strip_exif = false preserves EXIF on the single converted image
   const preservedNoVariants = await processImageUpload(new Uint8Array(sourceWithExif), 'camera.jpg', 'image/jpeg', {
     auto_convert_format: 'jpeg',
     compression_quality: 82,
@@ -526,7 +579,7 @@ test('12. Strip EXIF & GPS metadata and Generate responsive variants toggles are
   const preservedMeta = await sharp(preservedNoVariants.bytes).metadata()
   assert.equal(preservedNoVariants.exifStripped, false)
   assert.ok(preservedMeta.exif && preservedMeta.exif.byteLength > 0, 'EXIF metadata must be preserved when strip_exif is false')
-  assert.equal(preservedNoVariants.variants.length, 0, 'No responsive variants should be generated when generate_variants is false')
+  assert.equal(preservedNoVariants.variants.length, 0)
 })
 
 test('13. New PNG and JPEG uploads save in .webp by default', async () => {

@@ -60,7 +60,7 @@ type Organization = {
 }
 
 type ImageVariant = {
-  name: 'thumb' | 'medium' | 'large'
+  name: 'thumb' | 'medium'
   width: number
   height: number
   size_bytes: number
@@ -326,6 +326,8 @@ function App({ user }: DashboardProps) {
   const [searchTerm, setSearchTerm] = useState('')
   const [uploadOpen, setUploadOpen] = useState(false)
   const [organizationModalOpen, setOrganizationModalOpen] = useState(false)
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
   const [newOrganizationName, setNewOrganizationName] = useState('')
   const [selectedFiles, setSelectedFiles] = useState<File[]>([])
   const [uploadTitle, setUploadTitle] = useState('')
@@ -577,6 +579,8 @@ function App({ user }: DashboardProps) {
   }
 
   const logout = async () => {
+    if (signingOut) return
+    setSigningOut(true)
     try {
       const result = await apiRequest<{ ok?: boolean; message?: string }>('/auth/sign-out', { method: 'POST' })
       const userLabel = dashboard?.user?.name || dashboard?.user?.email
@@ -590,11 +594,14 @@ function App({ user }: DashboardProps) {
       } catch {
         // Ignore storage errors
       }
+      setSignOutConfirmOpen(false)
       setToast(customMessage)
       window.setTimeout(() => {
         window.location.assign('/auth/sign-in?signed_out=1')
       }, 650)
     } catch (signOutError) {
+      setSigningOut(false)
+      setSignOutConfirmOpen(false)
       setToast(signOutError instanceof Error ? signOutError.message : 'Unable to sign out.')
     }
   }
@@ -1080,7 +1087,7 @@ function App({ user }: DashboardProps) {
         provider={dashboard.storage_provider}
         storageUsed={metrics.storage_bytes}
         storageLimit={activeOrganization?.storage_limit_bytes ?? 0}
-        logout={logout}
+        logout={() => setSignOutConfirmOpen(true)}
         openOrganizations={() => navigate('organizations')}
       />
       <div className="main-shell">
@@ -1350,6 +1357,14 @@ function App({ user }: DashboardProps) {
           close={() => setOrganizationModalOpen(false)}
           submit={createOrganization}
           saving={saving}
+        />
+      )}
+      {signOutConfirmOpen && (
+        <SignOutConfirmModal
+          email={user.email}
+          close={() => setSignOutConfirmOpen(false)}
+          confirm={() => void logout()}
+          signingOut={signingOut}
         />
       )}
       {toast && (
@@ -2142,7 +2157,11 @@ function ImagesPage({
                             type="button"
                             className="variant-chip"
                             onClick={() => void copyText(variant.url, `${variant.name} variant URL copied.`)}
-                            title={`${variant.width}×${variant.height} (${formatBytes(variant.size_bytes)})`}
+                            title={
+                              variant.size_bytes > 0
+                                ? `${variant.width}×${variant.height} (${formatBytes(variant.size_bytes)})`
+                                : `${variant.width}×${variant.height} (on-demand)`
+                            }
                           >
                             {variant.name} {variant.width}w <Copy size={10} />
                           </button>
@@ -3501,7 +3520,7 @@ function SettingsPage(props: {
               />
               <ToggleRow
                 title="Generate responsive variants"
-                description="Create thumb (320w), medium (800w), and large (1600w) presets on upload."
+                description="Serve thumb (320w) and medium (800w) on demand from the single stored image without saving extra copies."
                 checked={props.generateVariants}
                 onChange={props.setGenerateVariants}
               />
@@ -4050,7 +4069,7 @@ function ImagePreviewModal({
   copyText: (value: string, message: string) => void
   onDelete: (image: ImageRecord) => Promise<void> | void
 }) {
-  const [selectedVariant, setSelectedVariant] = useState<'original' | 'thumb' | 'medium' | 'large'>('original')
+  const [selectedVariant, setSelectedVariant] = useState<'original' | 'thumb' | 'medium'>('original')
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
 
@@ -4142,7 +4161,9 @@ function ImagePreviewModal({
             </div>
             <div className="preview-meta-row">
               <span>Optimized size</span>
-              <strong className="accent">{formatBytes(displaySize)}</strong>
+              <strong className="accent">
+                {activeVariantObj && displaySize === 0 ? 'On-demand' : formatBytes(displaySize)}
+              </strong>
             </div>
             {image.original_size_bytes ? (
               <div className="preview-meta-row">
@@ -4369,6 +4390,66 @@ function OrganizationModal({
           </button>
         </div>
       </form>
+    </div>
+  )
+}
+
+function SignOutConfirmModal({
+  email,
+  close,
+  confirm,
+  signingOut,
+}: {
+  email: string
+  close: () => void
+  confirm: () => void
+  signingOut: boolean
+}) {
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !signingOut) close()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [close, signingOut])
+
+  return (
+    <div
+      className="modal-backdrop centered"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !signingOut) close()
+      }}
+    >
+      <section className="small-modal" role="dialog" aria-modal="true" aria-labelledby="sign-out-title">
+        <div className="drawer-header">
+          <div>
+            <div className="eyebrow">Confirm sign out</div>
+            <h2 id="sign-out-title">Sign out of Denivapx?</h2>
+          </div>
+          <button
+            className="icon-button"
+            type="button"
+            aria-label="Close dialog"
+            onClick={close}
+            disabled={signingOut}
+          >
+            <X size={18} />
+          </button>
+        </div>
+        <p style={{ margin: '0 0 20px', fontSize: 13, lineHeight: 1.55, color: 'var(--muted)' }}>
+          Are you sure you want to sign out of <strong>{email}</strong>? You will need to sign in again to access your
+          workspace.
+        </p>
+        <div className="drawer-actions" style={{ marginTop: 0 }}>
+          <button className="button button-light" type="button" onClick={close} disabled={signingOut}>
+            Cancel
+          </button>
+          <button className="button button-danger" type="button" onClick={confirm} disabled={signingOut}>
+            <LogOut size={15} /> {signingOut ? 'Signing out…' : 'Yes, sign out'}
+          </button>
+        </div>
+      </section>
     </div>
   )
 }

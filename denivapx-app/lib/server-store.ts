@@ -87,7 +87,7 @@ export type ApiKeyRecord = {
 }
 
 export type StoredImageVariant = {
-  name: 'thumb' | 'medium' | 'large'
+  name: 'thumb' | 'medium'
   width: number
   height: number
   size_bytes: number
@@ -268,7 +268,7 @@ export function deleteImageBlobs(imageId: string) {
   }
 }
 
-export function getImageDeliveryBytes(image: StoredImageRecord, variantName?: 'thumb' | 'medium' | 'large' | null): Uint8Array {
+export function getImageDeliveryBytes(image: StoredImageRecord, variantName?: 'thumb' | 'medium' | null): Uint8Array {
   if (variantName) {
     const variant = image.variants.find((v) => v.name === variantName)
     if (!variant) return new Uint8Array(0)
@@ -1221,6 +1221,35 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
       ? Math.max(0, Math.round(((image.original_size_bytes - image.size_bytes) / image.original_size_bytes) * 100))
       : 0
 
+  const variantsEnabled = resolvedOrg ? resolvedOrg.generate_variants : true
+  const onDemandVariants: Array<{
+    name: 'thumb' | 'medium'
+    width: number
+    height: number
+    size_bytes: number
+    content_type: string
+    url: string
+  }> = []
+  if (variantsEnabled && image.content_type !== 'image/gif' && image.width > 0 && image.height > 0) {
+    const targets: Array<{ name: 'thumb' | 'medium'; maxWidth: number }> = [
+      { name: 'thumb', maxWidth: 320 },
+      { name: 'medium', maxWidth: 800 },
+    ]
+    for (const target of targets) {
+      if (image.width <= target.maxWidth && target.name !== 'thumb') continue
+      const vWidth = Math.min(image.width, target.maxWidth)
+      const vHeight = Math.max(1, Math.round(image.height * (vWidth / image.width)))
+      onDemandVariants.push({
+        name: target.name,
+        width: vWidth,
+        height: vHeight,
+        size_bytes: 0,
+        content_type: image.content_type,
+        url: buildDeliveryUrl(resolvedOrg, image.id, origin, target.name, version),
+      })
+    }
+  }
+
   return {
     id: image.id,
     filename: image.filename,
@@ -1235,14 +1264,7 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
     exif_stripped: image.exif_stripped,
     version,
     url: buildDeliveryUrl(resolvedOrg, image.id, origin, null, version),
-    variants: image.variants.map((variant) => ({
-      name: variant.name,
-      width: variant.width,
-      height: variant.height,
-      size_bytes: variant.size_bytes,
-      content_type: variant.content_type,
-      url: buildDeliveryUrl(resolvedOrg, image.id, origin, variant.name, version),
-    })),
+    variants: onDemandVariants,
     created_at: image.created_at,
   }
 }

@@ -93,9 +93,19 @@ async function handleDelivery(
 
   const org = store.organizations.get(image.organization_id)
   const variantParam = request.nextUrl.searchParams.get('variant')
+  const variantsEnabled = org ? org.generate_variants : true
   const variant =
-    variantParam === 'thumb' || variantParam === 'medium' || variantParam === 'large'
-      ? image.variants.find((v) => v.name === variantParam) ?? null
+    variantsEnabled &&
+    image.content_type !== 'image/gif' &&
+    (variantParam === 'thumb' || variantParam === 'medium')
+      ? (image.variants.find((v) => v.name === variantParam) ?? {
+          name: variantParam,
+          width: variantParam === 'thumb' ? Math.min(image.width || 320, 320) : Math.min(image.width || 800, 800),
+          height: image.height || 0,
+          size_bytes: 0,
+          content_type: image.content_type,
+          data: new Uint8Array(0),
+        })
       : null
 
   const corsCheck = resolveCorsAndOriginCheck(request, org)

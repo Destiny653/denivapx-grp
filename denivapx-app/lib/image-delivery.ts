@@ -5,6 +5,7 @@ import {
   type ImageDeliveryCache,
   type OriginFetchResult,
 } from './image-cache'
+import { generateImageVariantOnDemand } from './image-processor'
 import {
   getImageDeliveryBytes,
   signDeliveryParams,
@@ -63,7 +64,7 @@ export function resolveImageDeliveryUrl(params: {
   org: OrganizationRecord | undefined
   imageId: string
   origin: string
-  variant?: 'thumb' | 'medium' | 'large' | null
+  variant?: 'thumb' | 'medium' | null
   version?: string
 }): string {
   const { org, imageId, origin, variant = null, version } = params
@@ -231,7 +232,7 @@ export async function deliverCachedImage(options: DeliverImageOptions): Promise<
 
   const headers: Record<string, string> = {
     'Content-Type': contentType || 'application/octet-stream',
-    'Content-Length': String(contentLength),
+    ...(contentLength > 0 ? { 'Content-Length': String(contentLength) } : {}),
     'Content-Disposition': `${downloadMode ? 'attachment' : 'inline'}; filename="${safeFilename}"`,
     'Cache-Control': policy.cacheControl,
     'CDN-Cache-Control': policy.cdnCacheControl,
@@ -285,7 +286,40 @@ export async function deliverCachedImage(options: DeliverImageOptions): Promise<
   const fetcher: () => Promise<OriginFetchResult> =
     options.originFetcher ??
     (async () => {
-      const bytes = getImageDeliveryBytes(image, variantName)
+      if (variantName) {
+        const preStored = getImageDeliveryBytes(image, variantName)
+        if (preStored.byteLength > 0) {
+          return {
+            bytes: preStored,
+            contentType: contentType || 'application/octet-stream',
+            sizeBytes: preStored.byteLength,
+            etag,
+            version,
+          }
+        }
+        const primaryBytes = getImageDeliveryBytes(image, null)
+        const generated = await generateImageVariantOnDemand(primaryBytes, variantName, image.content_type, {
+          quality: org?.compression_quality,
+          lossless: org?.lossless,
+        })
+        if (generated && generated.bytes.byteLength > 0) {
+          return {
+            bytes: generated.bytes,
+            contentType: generated.content_type,
+            sizeBytes: generated.bytes.byteLength,
+            etag,
+            version,
+          }
+        }
+        return {
+          bytes: primaryBytes,
+          contentType: image.content_type || 'application/octet-stream',
+          sizeBytes: primaryBytes.byteLength,
+          etag,
+          version,
+        }
+      }
+      const bytes = getImageDeliveryBytes(image, null)
       return {
         bytes,
         contentType: contentType || 'application/octet-stream',
