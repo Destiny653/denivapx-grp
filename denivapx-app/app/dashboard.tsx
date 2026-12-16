@@ -2548,6 +2548,7 @@ function ApiAccessPage({
 }) {
   const [pkgManager, setPkgManager] = useState<'npm' | 'pnpm' | 'yarn' | 'bun' | 'pip'>('npm')
   const [codeTab, setCodeTab] = useState<'node' | 'nextjs' | 'python' | 'curl'>('node')
+  const [methodFilter, setMethodFilter] = useState<'all' | 'create' | 'read' | 'update' | 'delete'>('all')
   const [embedActiveKey, setEmbedActiveKey] = useState(false)
 
   const resolvedApiBase = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'https://api.denivapx.com')
@@ -2569,6 +2570,126 @@ function ApiAccessPage({
     `DENIVAPX_TOKEN=${tokenPlaceholder}`,
   ].join('\n')
 
+  const sdkMethods: Array<{
+    id: string
+    category: 'create' | 'read' | 'update' | 'delete'
+    categoryLabel: string
+    httpMethod: 'POST' | 'GET' | 'PATCH' | 'DELETE'
+    endpoint: string
+    signature: string
+    title: string
+    summary: string
+    snippet: string
+  }> = [
+    {
+      id: 'upload',
+      category: 'create',
+      categoryLabel: 'Create · Single',
+      httpMethod: 'POST',
+      endpoint: '/v1/images',
+      signature: 'denivapx.images.upload({ file, filename, contentType, title?, description? })',
+      title: 'Upload a single image',
+      summary: `Accepts Buffer, Blob, File, or Uint8Array. Automatically optimizes and saves as .${effectiveFormat} with immutable cache headers.`,
+      snippet: `const image = await denivapx.images.upload({
+  file: await readFile("./hero.png"),
+  filename: "hero.png",
+  contentType: "image/png",
+  title: "Hero banner",
+});
+console.log(image.id, image.filename, image.url);`,
+    },
+    {
+      id: 'uploadMany',
+      category: 'create',
+      categoryLabel: 'Create · Multi',
+      httpMethod: 'POST',
+      endpoint: '/v1/images/bulk',
+      signature: 'denivapx.images.uploadMany(files, { title?, description? })',
+      title: 'Upload multiple images in one request',
+      summary: `Batch-upload an array of files in a single multipart request. Each image is converted to .${effectiveFormat} independently.`,
+      snippet: `const uploaded = await denivapx.images.uploadMany([
+  { file: await readFile("./one.jpg"), filename: "one.jpg", contentType: "image/jpeg" },
+  { file: await readFile("./two.png"), filename: "two.png", contentType: "image/png" },
+], { title: "Product gallery" });`,
+    },
+    {
+      id: 'list',
+      category: 'read',
+      categoryLabel: 'Read · List',
+      httpMethod: 'GET',
+      endpoint: '/v1/images',
+      signature: 'denivapx.images.list()',
+      title: 'List workspace images',
+      summary: 'Returns all active images in the scoped workspace with cached delivery URLs, dimensions, sizes, and responsive variants.',
+      snippet: `const images = await denivapx.images.list();
+for (const img of images) {
+  console.log(img.id, img.filename, img.url);
+}`,
+    },
+    {
+      id: 'get',
+      category: 'read',
+      categoryLabel: 'Read · Single',
+      httpMethod: 'GET',
+      endpoint: '/v1/images/:id',
+      signature: 'denivapx.images.get(imageId)',
+      title: 'Fetch a single image by ID',
+      summary: 'Retrieves full metadata, current versioned URL, ETag, and generated variant URLs for one image.',
+      snippet: `const image = await denivapx.images.get("img-id-1");
+console.log(image.url, image.variants);`,
+    },
+    {
+      id: 'update',
+      category: 'update',
+      categoryLabel: 'Update · Metadata & File',
+      httpMethod: 'PATCH',
+      endpoint: '/v1/images/:id',
+      signature: 'denivapx.images.update(imageId, { title?, description?, filename?, file?, contentType? })',
+      title: 'Update metadata or replace image file',
+      summary: `Sends JSON for metadata-only edits or multipart form-data when replacing the binary. Re-encodes replacements to .${effectiveFormat}, rotates the version hash, and invalidates cached responses automatically.`,
+      snippet: `// Update title & description only
+await denivapx.images.update(image.id, {
+  title: "Summer hero v2",
+  description: "Updated landing banner",
+});
+
+// Or replace the image file + metadata in one call
+const updated = await denivapx.images.update(image.id, {
+  file: await readFile("./hero-v2.png"),
+  filename: "hero-v2.png",
+  contentType: "image/png",
+  title: "Summer hero v2",
+});`,
+    },
+    {
+      id: 'delete',
+      category: 'delete',
+      categoryLabel: 'Delete · Single',
+      httpMethod: 'DELETE',
+      endpoint: '/v1/images/:id',
+      signature: 'denivapx.images.delete(imageId)',
+      title: 'Delete a single image',
+      summary: 'Removes the image, its responsive variants, and purges its cached delivery entries immediately.',
+      snippet: `await denivapx.images.delete("img-id-1");`,
+    },
+    {
+      id: 'deleteMany',
+      category: 'delete',
+      categoryLabel: 'Delete · Multi',
+      httpMethod: 'POST',
+      endpoint: '/v1/images/bulk/delete',
+      signature: 'denivapx.images.deleteMany(imageIds)  // or delete(imageIds)',
+      title: 'Delete multiple images in one go',
+      summary: 'Deletes up to 100 images in a single request and returns deletedCount, deletedIds, and notFoundIds.',
+      snippet: `const result = await denivapx.images.deleteMany(["img-id-1", "img-id-2"]);
+// Shorthand also supported: await denivapx.images.delete(["img-id-1", "img-id-2"]);
+console.log(result.deletedCount, result.deletedIds, result.notFoundIds);`,
+    },
+  ]
+
+  const visibleMethods =
+    methodFilter === 'all' ? sdkMethods : sdkMethods.filter((method) => method.category === methodFilter)
+
   const codeSnippets: Record<'node' | 'nextjs' | 'python' | 'curl', { label: string; code: string }> = {
     node: {
       label: 'Node.js / TypeScript (denivapx)',
@@ -2578,7 +2699,7 @@ import { readFile } from "node:fs/promises";
 // Reads DENIVAPX_TOKEN and DENIVAPX_BASE_URL automatically from .env
 const denivapx = new Denivapx();
 
-// Upload any PNG/JPEG — automatically saved as .${effectiveFormat} with immutable CDN caching
+// CREATE — Upload PNG/JPEG (auto-saved as .${effectiveFormat} with immutable caching)
 const image = await denivapx.images.upload({
   file: await readFile("./hero.png"),
   filename: "hero.png",
@@ -2586,15 +2707,20 @@ const image = await denivapx.images.upload({
   title: "Hero banner",
 });
 
-console.log(image.filename); // "hero.${effectiveFormat}"
-console.log(image.url);      // Cached delivery URL
+// UPDATE — Edit metadata or swap the underlying file (cache auto-invalidates)
+const updated = await denivapx.images.update(image.id, {
+  title: "Hero banner v2",
+  file: await readFile("./hero-v2.png"),
+  filename: "hero-v2.png",
+  contentType: "image/png",
+});
 
-// Delete a single image or multiple images in one go
-await denivapx.images.delete(image.id);
+// DELETE — Remove a single image or delete multiple images in one go
+await denivapx.images.delete(updated.id);
 await denivapx.images.deleteMany(["img-id-1", "img-id-2"]);`,
     },
     nextjs: {
-      label: 'Next.js App Router (app/api/upload/route.ts)',
+      label: 'Next.js App Router (app/api/images/route.ts)',
       code: `import { NextResponse } from "next/server";
 import { Denivapx } from "denivapx";
 
@@ -2610,8 +2736,21 @@ export async function POST(req: Request) {
     filename: file.name,
     contentType: file.type,
   });
-
   return NextResponse.json({ id: uploaded.id, url: uploaded.url, variants: uploaded.variants });
+}
+
+export async function PATCH(req: Request) {
+  const { id, title, description } = await req.json();
+  const updated = await denivapx.images.update(id, { title, description });
+  return NextResponse.json(updated);
+}
+
+export async function DELETE(req: Request) {
+  const { ids } = await req.json(); // string or string[]
+  const result = Array.isArray(ids)
+    ? await denivapx.images.deleteMany(ids)
+    : await denivapx.images.delete(ids);
+  return NextResponse.json({ ok: true, result });
 }`,
     },
     python: {
@@ -2634,11 +2773,27 @@ image = client.images.upload(
 print(image.filename, image.url)  # Saved as .${effectiveFormat}`,
     },
     curl: {
-      label: 'REST API (cURL)',
-      code: `curl -X POST "${resolvedApiBase}/v1/images" \\
+      label: 'REST API (cURL — Create · Update · Delete)',
+      code: `# 1. Create (upload)
+curl -X POST "${resolvedApiBase}/v1/images" \\
   -H "Authorization: Bearer ${embedActiveKey && oneTimeKey ? oneTimeKey : '$DENIVAPX_TOKEN'}" \\
   -F "file=@./hero.png" \\
-  -F "title=Hero banner"`,
+  -F "title=Hero banner"
+
+# 2. Update metadata (or pass -F "file=@./hero-v2.png" to replace file)
+curl -X PATCH "${resolvedApiBase}/v1/images/IMAGE_ID" \\
+  -H "Authorization: Bearer ${embedActiveKey && oneTimeKey ? oneTimeKey : '$DENIVAPX_TOKEN'}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"title":"Hero banner v2"}'
+
+# 3. Delete single or bulk
+curl -X DELETE "${resolvedApiBase}/v1/images/IMAGE_ID" \\
+  -H "Authorization: Bearer ${embedActiveKey && oneTimeKey ? oneTimeKey : '$DENIVAPX_TOKEN'}"
+
+curl -X POST "${resolvedApiBase}/v1/images/bulk/delete" \\
+  -H "Authorization: Bearer ${embedActiveKey && oneTimeKey ? oneTimeKey : '$DENIVAPX_TOKEN'}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"ids":["IMAGE_ID_1","IMAGE_ID_2"]}'`,
     },
   }
 
@@ -2647,7 +2802,7 @@ print(image.filename, image.url)  # Saved as .${effectiveFormat}`,
       <PageIntro
         eyebrow="Live developer access"
         title="API keys & easy SDK integration"
-        description="Connect your app in 60 seconds with the denivapx npm package — just as simple as Cloudflare R2 access setup."
+        description="Connect your app in 60 seconds with the denivapx npm package — full Create, Read, Update, and Delete (single & bulk) support."
         actions={
           <button className="button button-accent" disabled={!organization} onClick={createApiKey}>
             <Plus size={16} /> Create API key
@@ -2863,8 +3018,8 @@ print(image.filename, image.url)  # Saved as .${effectiveFormat}`,
             <div className="quickstart-step-head">
               <span className="step-num">03</span>
               <div>
-                <strong>Upload & deliver in 5 lines</strong>
-                <span>Every uploaded PNG or JPEG is converted to .{effectiveFormat} by default and cached at the edge.</span>
+                <strong>Create, update & delete images</strong>
+                <span>Every uploaded or replaced image is saved as .{effectiveFormat} by default and cached at the edge.</span>
               </div>
               <div className="snippet-tabs">
                 {(['node', 'nextjs', 'python', 'curl'] as const).map((tab) => (
@@ -2901,6 +3056,82 @@ print(image.filename, image.url)  # Saved as .${effectiveFormat}`,
           <ShieldCheck size={15} />
           <span>SDK access uses scoped organization bearer keys. Dashboard sessions are verified separately by the Denivapx control plane.</span>
         </p>
+      </section>
+
+      {/* SDK & REST Methods Reference (Create, Read, Update, Delete) */}
+      <section className="panel sdk-methods-panel">
+        <PanelHeading
+          icon={Sliders}
+          eyebrow="SDK & REST methods"
+          title="Create, Read, Update & Delete reference"
+          action={
+            <div className="snippet-tabs" role="tablist" aria-label="Filter SDK methods">
+              {(
+                [
+                  { id: 'all', label: 'All (7)' },
+                  { id: 'create', label: 'Create' },
+                  { id: 'read', label: 'Read' },
+                  { id: 'update', label: 'Update' },
+                  { id: 'delete', label: 'Delete' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={methodFilter === tab.id}
+                  className={`snippet-tab ${methodFilter === tab.id ? 'active' : ''}`}
+                  onClick={() => setMethodFilter(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          }
+        />
+
+        <p className="panel-copy">
+          Every method in the <code>denivapx</code> npm package maps directly to a scoped REST endpoint authenticated with <code>Authorization: Bearer &lt;token&gt;</code>.
+        </p>
+
+        <div className="sdk-methods-grid">
+          {visibleMethods.map((method) => (
+            <article className="sdk-method-card" key={method.id}>
+              <div className="sdk-method-top">
+                <div className="sdk-method-route">
+                  <span className={`sdk-method-badge method-${method.httpMethod.toLowerCase()}`}>
+                    {method.httpMethod}
+                  </span>
+                  <code>{method.endpoint}</code>
+                </div>
+                <span className={`sdk-method-op op-${method.category}`}>{method.categoryLabel}</span>
+              </div>
+
+              <div className="sdk-method-body">
+                <strong>{method.title}</strong>
+                <code className="sdk-method-sig">{method.signature}</code>
+                <p>{method.summary}</p>
+              </div>
+
+              <div className="code-snippet sdk-method-code">
+                <div className="code-topline">
+                  <span>denivapx (Node / TS)</span>
+                  <button
+                    type="button"
+                    className="code-copy"
+                    aria-label={`Copy ${method.title} snippet`}
+                    onClick={() => void copyText(method.snippet, `Copied ${method.id} snippet.`)}
+                  >
+                    <Copy size={13} />
+                  </button>
+                </div>
+                <pre>
+                  <code>{method.snippet}</code>
+                </pre>
+              </div>
+            </article>
+          ))}
+        </div>
       </section>
 
       <section className="panel token-panel">

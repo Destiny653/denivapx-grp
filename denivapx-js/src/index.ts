@@ -1,4 +1,11 @@
-import type { BulkDeleteResult, DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
+import type {
+  BulkDeleteResult,
+  DenivapxOptions,
+  Image,
+  ImageUpdateInput,
+  ImageUploadInput,
+  ImageVariant,
+} from "./types.js";
 import { DenivapxError } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -100,6 +107,56 @@ export class ImagesResource {
   async list(): Promise<Image[]> {
     const payload = await this.client.request<ApiImage[]>("/v1/images");
     return payload.map(toImage);
+  }
+
+  async get(imageId: string): Promise<Image> {
+    const cleaned = imageId.trim();
+    if (!cleaned) throw new Error("imageId is required");
+    return toImage(await this.client.request<ApiImage>(`/v1/images/${encodeURIComponent(cleaned)}`));
+  }
+
+  /**
+   * Update an existing image's metadata (`title`, `description`, `filename`) and/or replace its file.
+   * When replacing `file`, the image is re-converted (default `.webp`), cache-invalidated, and assigned a new version URL.
+   */
+  async update(imageId: string, input: ImageUpdateInput): Promise<Image> {
+    const cleaned = imageId.trim();
+    if (!cleaned) throw new Error("imageId is required");
+
+    const hasMetadata =
+      input.title !== undefined || input.description !== undefined || input.filename !== undefined;
+    if (input.file === undefined && !hasMetadata) {
+      throw new Error("update requires at least one field (file, title, description, or filename)");
+    }
+
+    if (input.file !== undefined) {
+      const form = new FormData();
+      const contentType = input.contentType ?? "application/octet-stream";
+      const uploadName = input.filename ?? "updated-image.webp";
+      form.append("file", toBlob(input.file, contentType), uploadName);
+      if (input.title !== undefined) form.append("title", input.title ?? "");
+      if (input.description !== undefined) form.append("description", input.description ?? "");
+      if (input.filename !== undefined) form.append("filename", input.filename);
+      return toImage(
+        await this.client.request<ApiImage>(`/v1/images/${encodeURIComponent(cleaned)}`, {
+          method: "PATCH",
+          body: form,
+        }),
+      );
+    }
+
+    const body: Record<string, string | null> = {};
+    if (input.title !== undefined) body.title = input.title;
+    if (input.description !== undefined) body.description = input.description;
+    if (input.filename !== undefined) body.filename = input.filename;
+
+    return toImage(
+      await this.client.request<ApiImage>(`/v1/images/${encodeURIComponent(cleaned)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
   }
 
   /** Delete a single image by ID, or pass an array of IDs to delete multiple images in one go. */
@@ -219,5 +276,12 @@ export function createDenivapx(options: DenivapxOptions = {}): Denivapx {
   return new Denivapx(options);
 }
 
-export type { BulkDeleteResult, DenivapxOptions, Image, ImageUploadInput, ImageVariant } from "./types.js";
+export type {
+  BulkDeleteResult,
+  DenivapxOptions,
+  Image,
+  ImageUpdateInput,
+  ImageUploadInput,
+  ImageVariant,
+} from "./types.js";
 export { DenivapxError } from "./types.js";

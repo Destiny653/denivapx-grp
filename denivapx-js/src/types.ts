@@ -45,6 +45,16 @@ export interface ImageUploadInput {
   description?: string;
 }
 
+export interface ImageUpdateInput {
+  /** Optional replacement image bytes/Blob. Automatically converted to .webp by default and cache-busted. */
+  file?: Blob | ArrayBuffer | Uint8Array;
+  /** Optional updated filename (required if replacing file with raw bytes). */
+  filename?: string;
+  contentType?: string;
+  title?: string | null;
+  description?: string | null;
+}
+
 export class DenivapxError extends Error {
   readonly status: number;
   readonly details: unknown;

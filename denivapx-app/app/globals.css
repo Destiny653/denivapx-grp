@@ -458,6 +458,7 @@ h1 {
 .method { font-weight: 600; }
 .method-post { color: var(--dvx-accent-hover); }
 .method-get { color: #52525b; }
+.method-patch { color: #b45309; }
 .method-delete { color: var(--danger); }
 
 .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 22px; }
@@ -982,8 +983,128 @@ h1 {
   cursor: pointer;
 }
 
+.sdk-methods-panel {
+  margin-top: 22px;
+}
+
+.sdk-methods-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  padding: 0 20px 20px;
+}
+
+.sdk-method-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.86);
+  min-width: 0;
+}
+
+.sdk-method-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sdk-method-route {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sdk-method-route code {
+  font: 600 11px var(--mono);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sdk-method-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  font: 700 10px var(--mono);
+  letter-spacing: 0.04em;
+  border: 1px solid currentColor;
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.sdk-method-op {
+  font: 700 9px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 7px;
+  background: #f4f4f5;
+  color: var(--muted);
+}
+
+.sdk-method-op.op-create {
+  background: rgba(255, 111, 26, 0.12);
+  color: var(--dvx-accent-deep);
+}
+
+.sdk-method-op.op-read {
+  background: rgba(82, 82, 91, 0.1);
+  color: #3f3f46;
+}
+
+.sdk-method-op.op-update {
+  background: rgba(217, 119, 6, 0.12);
+  color: #92400e;
+}
+
+.sdk-method-op.op-delete {
+  background: rgba(220, 38, 38, 0.1);
+  color: var(--danger);
+}
+
+.sdk-method-body {
+  display: grid;
+  gap: 5px;
+}
+
+.sdk-method-body strong {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.sdk-method-sig {
+  font: 600 10px/1.4 var(--mono);
+  color: var(--dvx-accent-deep);
+  background: rgba(255, 111, 26, 0.07);
+  padding: 5px 8px;
+  border-left: 2px solid var(--dvx-accent);
+  overflow-x: auto;
+}
+
+.sdk-method-body p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.sdk-method-code {
+  margin-top: auto;
+}
+
+.sdk-method-code pre {
+  margin: 0;
+  max-height: 185px;
+  overflow: auto;
+}
+
 @media (max-width: 820px) {
-  .integration-clarity-grid {
+  .integration-clarity-grid,
+  .sdk-methods-grid {
     grid-template-columns: 1fr;
   }
 }

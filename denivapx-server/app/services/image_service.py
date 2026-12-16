@@ -142,6 +142,116 @@ class ImageService:
             query = query.where(ImageRecord.organization_id == organization_id)
         return db.scalar(query)
 
+    def update(
+        self,
+        db: Session,
+        image_id: UUID,
+        organization_id: str,
+        *,
+        title: str | None = None,
+        title_set: bool = False,
+        description: str | None = None,
+        description_set: bool = False,
+        filename: str | None = None,
+        content: bytes | None = None,
+        content_type: str | None = None,
+        organization: OrganizationRecord | None = None,
+    ) -> ImageResponse | None:
+        record = self.get(db, image_id, organization_id)
+        if record is None:
+            return None
+
+        if title_set:
+            record.title = title
+        if description_set:
+            record.description = description
+
+        old_key = record.object_key
+        old_variant_keys = [
+            str(item["object_key"])
+            for item in parse_stored_variants(record.variants_json)
+            if isinstance(item, dict) and item.get("object_key")
+        ]
+        new_saved_keys: list[str] = []
+
+        if content is not None:
+            options = _org_optimization_options(organization)
+            processed = process_image_bytes(
+                content,
+                filename or record.filename,
+                content_type or record.content_type,
+                options,
+            )
+            new_key = self.storage.save(
+                organization_id,
+                record.id,
+                processed.filename,
+                processed.data,
+                processed.content_type,
+            )
+            new_saved_keys.append(new_key)
+
+            stored_variants: list[dict[str, object]] = []
+            for variant in processed.variants:
+                variant_key = self.storage.save(
+                    organization_id,
+                    f"{record.id}-{variant.name}",
+                    f"{variant.name}{variant.ext}",
+                    variant.data,
+                    variant.content_type,
+                )
+                new_saved_keys.append(variant_key)
+                stored_variants.append(
+                    {
+                        "name": variant.name,
+                        "object_key": variant_key,
+                        "width": variant.width,
+                        "height": variant.height,
+                        "size_bytes": variant.size_bytes,
+                        "content_type": variant.content_type,
+                    }
+                )
+
+            record.object_key = new_key
+            record.filename = processed.filename
+            record.content_type = processed.content_type or "application/octet-stream"
+            record.size_bytes = processed.optimized_size_bytes
+            record.original_size_bytes = processed.original_size_bytes
+            record.width = processed.width or None
+            record.height = processed.height or None
+            record.exif_stripped = processed.exif_stripped
+            record.variants_json = json.dumps(stored_variants) if stored_variants else None
+        elif filename is not None and filename.strip():
+            record.filename = filename.strip().replace("/", "").replace("\\", "")
+
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            for key in new_saved_keys:
+                try:
+                    self.storage.delete(key)
+                except Exception:
+                    pass
+            raise
+
+        db.refresh(record)
+        if content is not None:
+            new_key_set = set(new_saved_keys)
+            if old_key != record.object_key and old_key not in new_key_set:
+                try:
+                    self.storage.delete(old_key)
+                except Exception:
+                    pass
+            for old_vkey in old_variant_keys:
+                if old_vkey not in new_key_set:
+                    try:
+                        self.storage.delete(old_vkey)
+                    except Exception:
+                        pass
+
+        return self._to_response(record)
+
     def delete(self, db: Session, image_id: UUID, organization_id: str | None = None) -> bool:
         record = self.get(db, image_id, organization_id)
         if record is None:
