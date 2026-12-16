@@ -1,5 +1,7 @@
+import crypto from 'node:crypto'
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { getImageDeliveryCache } from '@/lib/image-cache'
 import { processImageUpload } from '@/lib/image-processor'
 import {
   appendAuditLog,
@@ -86,7 +88,9 @@ export async function POST(request: NextRequest) {
     img.height = processed.height
     img.exif_stripped = processed.exifStripped
     img.content_type = processed.contentType
-    img.etag = `"${sha256Hex(`${img.id}:${processed.optimizedSizeBytes}:${processed.contentType}:${org.auto_convert_format}:${org.compression_quality}:${org.max_width}:${org.max_height}`).slice(0, 24)}"`
+    const contentHash = crypto.createHash('sha256').update(processed.bytes).digest('hex').slice(0, 12)
+    img.etag = `"${sha256Hex(`${img.id}:${contentHash}:${processed.optimizedSizeBytes}:${processed.contentType}`).slice(0, 24)}"`
+    img.version = contentHash
     img.variants = processed.variants.map((v) => ({
       name: v.name,
       width: v.width,
@@ -96,6 +100,7 @@ export async function POST(request: NextRequest) {
       data: v.bytes,
     }))
     writeImageBlobs(img)
+    getImageDeliveryCache().invalidateImage(org.id, img.id)
     updatedCount += 1
   }
 

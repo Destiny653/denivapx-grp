@@ -118,6 +118,7 @@ export async function POST(request: NextRequest) {
           ? `${slugify(title)}${ext}`
           : item.filename
 
+    const contentHash = crypto.createHash('sha256').update(item.bytes).digest('hex').slice(0, 12)
     const record = {
       id,
       organization_id: org.id,
@@ -132,7 +133,8 @@ export async function POST(request: NextRequest) {
       height: item.height,
       exif_stripped: item.exifStripped,
       content_type: item.contentType,
-      etag: `"${sha256Hex(`${id}:${item.optimizedSizeBytes}:${item.contentType}`).slice(0, 24)}"`,
+      etag: `"${sha256Hex(`${id}:${contentHash}:${item.optimizedSizeBytes}:${item.contentType}`).slice(0, 24)}"`,
+      version: contentHash,
       created_at: new Date().toISOString(),
       data: item.bytes,
       sourceData: entry.sourceBytes,

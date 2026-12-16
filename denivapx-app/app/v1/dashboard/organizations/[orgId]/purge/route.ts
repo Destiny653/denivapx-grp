@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { getImageDeliveryCache } from '@/lib/image-cache'
+
 import {
   appendAuditLog,
   deleteImageBlobs,
@@ -58,6 +60,7 @@ export async function POST(
       purgedCount += 1
     }
   }
+  getImageDeliveryCache().invalidateOrganization(org.id)
 
   appendAuditLog(org.id, user, 'workspace.storage_purged', `Purged ${purgedCount} images from "${org.name}"`, {
     purged_count: purgedCount,

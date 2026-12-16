@@ -65,6 +65,11 @@ export default function AuthForm({ mode }: { mode: AuthMode }) {
         <div className="auth-aside-foot"><span className="status-dot" /> Secure workspace <span>v0.1</span></div>
       </div>
       <main className="auth-main">
+        <div className="milky-orange-backdrop" aria-hidden="true">
+          <span className="orange-oval-spot spot-1" />
+          <span className="orange-oval-spot spot-2" />
+          <span className="orange-oval-spot spot-3" />
+        </div>
         <div className="auth-card">
           <div className="auth-card-header">
             <div className="eyebrow">Secure organization access</div>

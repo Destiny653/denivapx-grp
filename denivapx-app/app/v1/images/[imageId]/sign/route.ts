@@ -51,6 +51,8 @@ export async function POST(
   const origin = org.custom_domain ? org.custom_domain.replace(/\/+$/, '') : getRequestOrigin(request)
   const url = new URL(`${origin}/v1/images/${image.id}/file`)
   if (variant) url.searchParams.set('variant', variant)
+  const version = image.version || image.etag.replace(/"/g, '').slice(0, 12)
+  if (version) url.searchParams.set('v', version)
   const { exp, sig } = signDeliveryParams(image.id, variant, ttl)
   url.searchParams.set('exp', String(exp))
   url.searchParams.set('sig', sig)

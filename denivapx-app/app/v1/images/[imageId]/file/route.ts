@@ -1,8 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { deliverCachedImage } from '@/lib/image-delivery'
 import {
   getAuthenticatedUser,
-  getImageDeliveryBytes,
   getRequestOrigin,
   getStore,
   incrementEdgeCacheHit,
@@ -49,31 +49,34 @@ function resolveCorsAndOriginCheck(
   return { allowed: true, corsOrigin: null }
 }
 
-function isAuthorizedPrivateAccess(
+function resolvePrivateAuthorization(
   request: NextRequest,
   org: OrganizationRecord | undefined,
   imageId: string,
   variantName: string | null,
-): boolean {
-  if (!org || !org.require_signed_urls) return true
+): { authorized: boolean; signedExpSec: number | null } {
+  if (!org || !org.require_signed_urls) {
+    return { authorized: true, signedExpSec: null }
+  }
 
   const exp = request.nextUrl.searchParams.get('exp')
   const sig = request.nextUrl.searchParams.get('sig')
   if (verifyDeliverySignature(imageId, variantName, exp, sig)) {
-    return true
+    const expNum = Number(exp)
+    return { authorized: true, signedExpSec: Number.isFinite(expNum) ? expNum : null }
   }
 
   const apiAuth = requireApiKey(request)
   if (apiAuth.ok && apiAuth.organizationId === org.id) {
-    return true
+    return { authorized: true, signedExpSec: null }
   }
 
   const user = getAuthenticatedUser(request)
   if (user && (user.role === 'admin' || user.id === org.owner_user_id)) {
-    return true
+    return { authorized: true, signedExpSec: null }
   }
 
-  return false
+  return { authorized: false, signedExpSec: null }
 }
 
 async function handleDelivery(
@@ -103,58 +106,50 @@ async function handleDelivery(
     )
   }
 
-  if (!isAuthorizedPrivateAccess(request, org, image.id, variant ? variant.name : null)) {
+  // Strictly enforce authorization BEFORE any cache lookup or private payload access
+  const authResult = resolvePrivateAuthorization(request, org, image.id, variant ? variant.name : null)
+  if (!authResult.authorized) {
     return NextResponse.json(
       { code: 'DVX_ORIGIN_FORBIDDEN', detail: 'Valid signed delivery token or workspace authorization required' },
       { status: 403 },
     )
   }
 
-  const payloadBytes = getImageDeliveryBytes(image, variant ? variant.name : null)
-  const contentType = variant ? variant.content_type : image.content_type
-  const contentLength = variant ? variant.size_bytes : image.size_bytes
-  const etag = variant ? `"${image.etag.replace(/"/g, '')}-${variant.name}"` : image.etag
+  // Never emit wildcard CORS on private/authenticated assets
+  const safeCorsOrigin =
+    org?.require_signed_urls && corsCheck.corsOrigin === '*' ? null : corsCheck.corsOrigin
 
+  const hasVersionParam = Boolean(request.nextUrl.searchParams.get('v')?.trim())
   const downloadMode = request.nextUrl.searchParams.get('download') === '1'
-  const baseFilename = variant
-    ? image.filename.replace(/(\.[^.]+)$/, `-${variant.name}$1`)
-    : image.filename
-  const safeFilename = baseFilename.replace(/["\\\r\n]/g, '_')
 
-  const ttl = org ? org.cache_control_ttl_seconds : 86400
-  const cacheControl = org?.require_signed_urls
-    ? `private, max-age=${ttl}`
-    : `public, max-age=${ttl}, s-maxage=${ttl}`
+  const delivered = await deliverCachedImage({
+    image,
+    org,
+    variant,
+    hasVersionParam,
+    ifNoneMatch: request.headers.get('if-none-match'),
+    edgeCacheHeader: request.headers.get('x-dvx-cache'),
+    downloadMode,
+    corsOrigin: safeCorsOrigin,
+    method,
+    signedUrlExpiresAtSec: authResult.signedExpSec,
+  })
 
-  const headers: Record<string, string> = {
-    'Content-Type': contentType || 'application/octet-stream',
-    'Content-Length': String(contentLength),
-    'Content-Disposition': `${downloadMode ? 'attachment' : 'inline'}; filename="${safeFilename}"`,
-    'Cache-Control': cacheControl,
-    ETag: etag,
-    Vary: 'Origin',
-    'X-DVX-Storage-Driver': org?.storage_driver || 'DVX_OBJECT_STORE',
-  }
-  if (corsCheck.corsOrigin) {
-    headers['Access-Control-Allow-Origin'] = corsCheck.corsOrigin
-  }
-
-  const ifNoneMatch = request.headers.get('if-none-match')
-  const cacheHeader = request.headers.get('x-dvx-cache')?.toUpperCase()
-  if ((ifNoneMatch && ifNoneMatch === etag) || cacheHeader === 'HIT') {
+  if (delivered.cacheStatus === 'EDGE_304') {
     incrementEdgeCacheHit(image.organization_id)
-    headers['X-DVX-Cache'] = 'HIT'
-    return new NextResponse(null, { status: 304, headers })
+  } else if (delivered.originFetched) {
+    // Only true cache misses that read from R2/origin increment Class B read_ops!
+    incrementReadOp(image.organization_id, variant ? 'transform_origin_read' : 'fetch', 1)
   }
 
-  headers['X-DVX-Cache'] = 'MISS'
-  if (method === 'HEAD') {
-    incrementReadOp(image.organization_id, 'head', 1)
-    return new NextResponse(null, { status: 200, headers })
+  if (delivered.status === 304 || method === 'HEAD' || !delivered.body) {
+    return new NextResponse(null, { status: delivered.status, headers: delivered.headers })
   }
 
-  incrementReadOp(image.organization_id, variant ? 'transform_origin_read' : 'fetch', 1)
-  return new NextResponse(Buffer.from(payloadBytes), { status: 200, headers })
+  return new NextResponse(Buffer.from(delivered.body), {
+    status: delivered.status,
+    headers: delivered.headers,
+  })
 }
 
 export async function GET(

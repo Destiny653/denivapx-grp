@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type { NextRequest, NextResponse } from 'next/server'
 
+import { getImageDeliveryCache } from './image-cache'
+
 export type UserRole = 'admin' | 'organization'
 export type DvxStorageDriver = 'DVX_OBJECT_STORE' | 'DVX_LOCAL_FS'
 export type DvxErrorCode = 'DVX_QUOTA_EXCEEDED' | 'DVX_SPEND_CAP_REACHED' | 'DVX_ORIGIN_FORBIDDEN'
@@ -108,6 +110,7 @@ export type StoredImageRecord = {
   exif_stripped: boolean
   content_type: string
   etag: string
+  version?: string
   created_at: string
   data: Uint8Array
   sourceData?: Uint8Array
@@ -382,6 +385,7 @@ export function saveStoreState() {
           exif_stripped: img.exif_stripped,
           content_type: img.content_type,
           etag: img.etag,
+          version: img.version,
           created_at: img.created_at,
           variants: img.variants.map((v) => ({
             name: v.name,
@@ -486,7 +490,7 @@ export function defaultWorkspacePolicy(): WorkspacePolicy {
     enforce_origin_allowlist: false,
     require_signed_urls: false,
     url_ttl_seconds: 3600,
-    cache_control_ttl_seconds: 86400,
+    cache_control_ttl_seconds: 31_536_000,
     storage_driver: config.storageDriver,
     object_store_endpoint: null,
     object_store_bucket: null,
@@ -944,6 +948,8 @@ export function computeOrganizationMetering(org: OrganizationRecord) {
 
   const storageUtilizationPct = org.storage_limit_bytes > 0 ? (currentBytes / org.storage_limit_bytes) * 100 : 0
 
+  const cacheStats = getImageDeliveryCache().getStats(org.id)
+
   return {
     billing_month: record.billing_month,
     storage_gb_months: Number(storageGbMonths.toFixed(6)),
@@ -957,8 +963,9 @@ export function computeOrganizationMetering(org: OrganizationRecord) {
     read_ops_total: totalReadOps,
     read_ops_limit: org.monthly_read_ops_limit,
     read_ops_breakdown: { ...record.read_ops },
-    edge_cache_hits: record.edge_cache_hits,
+    edge_cache_hits: record.edge_cache_hits + cacheStats.app_cache_hits,
     egress_bytes_unmetered: 0,
+    cache_stats: cacheStats,
     rate_card: config.rateCard,
     estimated_cost: {
       storage_overage_usd: Number(storageOverageUsd.toFixed(4)),
@@ -975,6 +982,7 @@ export function computeOrganizationMetering(org: OrganizationRecord) {
 export function applyRetentionSweep(org: OrganizationRecord): number {
   if (!org.retention_days || org.retention_days <= 0) return 0
   const store = getStore()
+  const cache = getImageDeliveryCache()
   const cutoff = Date.now() - org.retention_days * 86_400_000
   let pruned = 0
   syncStorageTimeWeight(org.id)
@@ -982,6 +990,7 @@ export function applyRetentionSweep(org: OrganizationRecord): number {
     if (img.organization_id === org.id && Date.parse(img.created_at) < cutoff) {
       store.images.delete(id)
       deleteImageBlobs(id)
+      cache.invalidateImage(org.id, id)
       pruned += 1
     }
   }
@@ -1028,11 +1037,13 @@ export function checkWriteBudgetAndQuota(
       const candidates = Array.from(store.images.values())
         .filter((img) => img.organization_id === org.id)
         .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      const cache = getImageDeliveryCache()
       for (const candidate of candidates) {
         if (currentBytes + incomingBytes <= org.storage_limit_bytes) break
         const freed = imageTotalBytes(candidate)
         store.images.delete(candidate.id)
         deleteImageBlobs(candidate.id)
+        cache.invalidateImage(org.id, candidate.id)
         currentBytes -= freed
         prunedCount += 1
       }
@@ -1192,7 +1203,7 @@ export function buildDeliveryUrl(
     url.searchParams.set('variant', variant)
   }
   if (versionTag) {
-    url.searchParams.set('v', versionTag.replace(/"/g, '').slice(0, 10))
+    url.searchParams.set('v', versionTag.replace(/"/g, '').slice(0, 12))
   }
   if (org?.require_signed_urls) {
     const { exp, sig } = signDeliveryParams(imageId, variant, org.url_ttl_seconds)
@@ -1204,6 +1215,7 @@ export function buildDeliveryUrl(
 
 export function toImageResponse(image: StoredImageRecord, origin: string, org?: OrganizationRecord) {
   const resolvedOrg = org ?? getStore().organizations.get(image.organization_id)
+  const version = image.version || image.etag.replace(/"/g, '').slice(0, 12)
   const savingsPct =
     image.original_size_bytes > 0
       ? Math.max(0, Math.round(((image.original_size_bytes - image.size_bytes) / image.original_size_bytes) * 100))
@@ -1221,16 +1233,28 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
     width: image.width,
     height: image.height,
     exif_stripped: image.exif_stripped,
-    url: buildDeliveryUrl(resolvedOrg, image.id, origin, null, image.etag),
+    version,
+    url: buildDeliveryUrl(resolvedOrg, image.id, origin, null, version),
     variants: image.variants.map((variant) => ({
       name: variant.name,
       width: variant.width,
       height: variant.height,
       size_bytes: variant.size_bytes,
       content_type: variant.content_type,
-      url: buildDeliveryUrl(resolvedOrg, image.id, origin, variant.name, image.etag),
+      url: buildDeliveryUrl(resolvedOrg, image.id, origin, variant.name, version),
     })),
     created_at: image.created_at,
+  }
+}
+
+function classifyCdnMode(customDomain: string | null): 'cloudflare_custom_domain' | 'r2_dev_unoptimized' | 'origin_direct' {
+  if (!customDomain || !customDomain.trim()) return 'origin_direct'
+  try {
+    const host = new URL(customDomain.trim()).hostname.toLowerCase()
+    if (host === 'r2.dev' || host.endsWith('.r2.dev')) return 'r2_dev_unoptimized'
+    return 'cloudflare_custom_domain'
+  } catch {
+    return 'origin_direct'
   }
 }
 
@@ -1254,6 +1278,7 @@ export function serializeWorkspaceSettings(org: OrganizationRecord) {
     strip_exif: org.strip_exif,
     generate_variants: org.generate_variants,
     custom_domain: org.custom_domain,
+    cdn_cache_mode: classifyCdnMode(org.custom_domain),
     allowed_origins: org.allowed_origins,
     enforce_origin_allowlist: org.enforce_origin_allowlist,
     require_signed_urls: org.require_signed_urls,

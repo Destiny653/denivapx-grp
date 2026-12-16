@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { getImageDeliveryCache } from '@/lib/image-cache'
+
 import {
   appendAuditLog,
   deleteImageBlobs,
@@ -117,6 +119,7 @@ export async function DELETE(
     if (key.organization_id === org.id) store.apiKeys.delete(keyId)
   }
   store.organizations.delete(org.id)
+  getImageDeliveryCache().invalidateOrganization(org.id)
 
   appendAuditLog(org.id, user, 'workspace.deleted', `Deleted workspace "${org.name}" and all associated keys/images`)
   recordRequestEvent(org.id, 'DELETE', `/v1/dashboard/organizations/${orgId}`, 204, performance.now() - startedAt)

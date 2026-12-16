@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { getImageDeliveryCache } from '@/lib/image-cache'
+
 import {
   appendAuditLog,
   dispatchWebhook,
@@ -50,6 +52,11 @@ export async function PATCH(request: NextRequest) {
   if (!org) {
     return NextResponse.json({ detail: 'Select an organization before updating settings' }, { status: 400 })
   }
+
+  const prevSigned = org.require_signed_urls
+  const prevCacheTtl = org.cache_control_ttl_seconds
+  const prevCustomDomain = org.custom_domain
+  const prevOriginEnforce = org.enforce_origin_allowlist
 
   if (body.filename_strategy !== undefined) {
     if (body.filename_strategy !== 'title' && body.filename_strategy !== 'id') {
@@ -281,6 +288,15 @@ export async function PATCH(request: NextRequest) {
     org.webhook_events = body.webhook_events.filter(
       (ev): ev is WebhookEventType => typeof ev === 'string' && VALID_WEBHOOK_EVENTS.has(ev as WebhookEventType),
     )
+  }
+
+  if (
+    org.require_signed_urls !== prevSigned ||
+    org.cache_control_ttl_seconds !== prevCacheTtl ||
+    org.custom_domain !== prevCustomDomain ||
+    org.enforce_origin_allowlist !== prevOriginEnforce
+  ) {
+    getImageDeliveryCache().invalidateOrganization(org.id)
   }
 
   appendAuditLog(

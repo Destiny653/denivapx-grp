@@ -80,6 +80,7 @@ type ImageRecord = {
   width?: number
   height?: number
   exif_stripped?: boolean
+  version?: string
   url: string
   variants?: ImageVariant[]
   created_at: string
@@ -93,6 +94,8 @@ type ApiKey = {
   last_used_at: string | null
   revoked: boolean
 }
+
+type CdnCacheMode = 'cloudflare_custom_domain' | 'r2_dev_unoptimized' | 'origin_direct'
 
 type WorkspaceSettings = {
   filename_strategy: 'title' | 'id'
@@ -112,6 +115,7 @@ type WorkspaceSettings = {
   strip_exif: boolean
   generate_variants: boolean
   custom_domain: string | null
+  cdn_cache_mode?: CdnCacheMode
   allowed_origins: string[]
   enforce_origin_allowlist: boolean
   require_signed_urls: boolean
@@ -137,6 +141,25 @@ type RateCard = {
   delete_ops_usd: number
 }
 
+type CacheStatsSummary = {
+  total_image_requests: number
+  cache_hits: number
+  app_cache_hits: number
+  edge_304_hits: number
+  cache_misses: number
+  r2_get_operations: number
+  coalesced_requests: number
+  cache_hit_ratio: number
+  cache_invalidations: number
+  avg_delivery_time_ms: number
+  bytes_served_from_cache: number
+  bytes_retrieved_from_r2: number
+  app_cache_entries: number
+  app_cache_bytes: number
+  app_cache_max_bytes: number
+  cache_errors: number
+}
+
 type MeteringSummary = {
   billing_month: string
   storage_gb_months: number
@@ -152,6 +175,7 @@ type MeteringSummary = {
   read_ops_breakdown: Record<string, number>
   edge_cache_hits: number
   egress_bytes_unmetered: number
+  cache_stats?: CacheStatsSummary
   rate_card: RateCard
   estimated_cost: {
     storage_overage_usd: number
@@ -309,6 +333,7 @@ function App({ user }: DashboardProps) {
   const [oneTimeKey, setOneTimeKey] = useState('')
   const [showToken, setShowToken] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [reoptimizing, setReoptimizing] = useState(false)
   const [confirmDeleteImageId, setConfirmDeleteImageId] = useState<string | null>(null)
   const [confirmRevokeKeyId, setConfirmRevokeKeyId] = useState<string | null>(null)
   const [previewImage, setPreviewImage] = useState<ImageRecord | null>(null)
@@ -335,7 +360,7 @@ function App({ user }: DashboardProps) {
   const [enforceOriginAllowlist, setEnforceOriginAllowlist] = useState(false)
   const [requireSignedUrls, setRequireSignedUrls] = useState(false)
   const [urlTtlSeconds, setUrlTtlSeconds] = useState(3600)
-  const [cacheControlTtlSeconds, setCacheControlTtlSeconds] = useState(86400)
+  const [cacheControlTtlSeconds, setCacheControlTtlSeconds] = useState(31_536_000)
   // Storage & lifecycle settings
   const [storageDriver, setStorageDriver] = useState<DvxStorageDriver>('DVX_OBJECT_STORE')
   const [objectStoreEndpoint, setObjectStoreEndpoint] = useState('')
@@ -784,9 +809,7 @@ function App({ user }: DashboardProps) {
     webhookEvents,
   ])
 
-  const saveSettings = async (reoptimizeExisting = false) => {
-    if (!activeOrganization) return
-    setSaving(true)
+  const buildSettingsRequestBody = () => {
     const allowedOrigins = allowedOriginsText
       .split(/[\n,]+/)
       .map((item) => item.trim())
@@ -796,63 +819,109 @@ function App({ user }: DashboardProps) {
     const clampedHeight = Math.min(8192, Math.max(64, Number.isFinite(maxHeight) && maxHeight > 0 ? Math.round(maxHeight) : 4000))
     const clampedQuality = Math.min(100, Math.max(1, Number.isFinite(compressionQuality) && compressionQuality > 0 ? Math.round(compressionQuality) : 82))
 
+    return {
+      clampedWidth,
+      clampedHeight,
+      clampedQuality,
+      payload: {
+        organization_id: activeOrganization?.id,
+        filename_strategy: filenameStrategy,
+        max_upload_bytes: maxUploadBytes,
+        storage_limit_bytes: storageLimitBytes,
+        monthly_write_ops_limit: monthlyWriteOpsLimit,
+        monthly_read_ops_limit: monthlyReadOpsLimit,
+        monthly_spend_cap_usd: monthlySpendCapUsd,
+        auto_convert_format: autoConvertFormat,
+        compression_quality: clampedQuality,
+        lossless,
+        max_width: clampedWidth,
+        max_height: clampedHeight,
+        strip_exif: stripExif,
+        generate_variants: generateVariants,
+        custom_domain: customDomain.trim() || null,
+        allowed_origins: allowedOrigins,
+        enforce_origin_allowlist: enforceOriginAllowlist,
+        require_signed_urls: requireSignedUrls,
+        url_ttl_seconds: urlTtlSeconds,
+        cache_control_ttl_seconds: cacheControlTtlSeconds,
+        storage_driver: storageDriver,
+        object_store_endpoint: objectStoreEndpoint.trim() || null,
+        object_store_bucket: objectStoreBucket.trim() || null,
+        object_store_region: objectStoreRegion.trim() || null,
+        ...(objectStoreAccessKey.trim() ? { object_store_access_key: objectStoreAccessKey.trim() } : {}),
+        ...(objectStoreSecretKey.trim() ? { object_store_secret_key: objectStoreSecretKey.trim() } : {}),
+        retention_days: retentionDays ? Number(retentionDays) : null,
+        capacity_policy: capacityPolicy,
+        alert_threshold_pct: alertThresholdPct,
+        webhook_url: webhookUrl.trim() || null,
+        ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+        webhook_events: webhookEvents,
+      },
+    }
+  }
+
+  /** Independent action #1: Persist settings ONLY (never converts existing images). */
+  const saveSettingsOnly = async () => {
+    if (!activeOrganization || saving || reoptimizing) return
+    setSaving(true)
+    const { payload } = buildSettingsRequestBody()
     try {
       await apiRequest('/dashboard/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          organization_id: activeOrganization.id,
-          filename_strategy: filenameStrategy,
-          max_upload_bytes: maxUploadBytes,
-          storage_limit_bytes: storageLimitBytes,
-          monthly_write_ops_limit: monthlyWriteOpsLimit,
-          monthly_read_ops_limit: monthlyReadOpsLimit,
-          monthly_spend_cap_usd: monthlySpendCapUsd,
-          auto_convert_format: autoConvertFormat,
-          compression_quality: clampedQuality,
-          lossless,
-          max_width: clampedWidth,
-          max_height: clampedHeight,
-          strip_exif: stripExif,
-          generate_variants: generateVariants,
-          custom_domain: customDomain.trim() || null,
-          allowed_origins: allowedOrigins,
-          enforce_origin_allowlist: enforceOriginAllowlist,
-          require_signed_urls: requireSignedUrls,
-          url_ttl_seconds: urlTtlSeconds,
-          cache_control_ttl_seconds: cacheControlTtlSeconds,
-          storage_driver: storageDriver,
-          object_store_endpoint: objectStoreEndpoint.trim() || null,
-          object_store_bucket: objectStoreBucket.trim() || null,
-          object_store_region: objectStoreRegion.trim() || null,
-          ...(objectStoreAccessKey.trim() ? { object_store_access_key: objectStoreAccessKey.trim() } : {}),
-          ...(objectStoreSecretKey.trim() ? { object_store_secret_key: objectStoreSecretKey.trim() } : {}),
-          retention_days: retentionDays ? Number(retentionDays) : null,
-          capacity_policy: capacityPolicy,
-          alert_threshold_pct: alertThresholdPct,
-          webhook_url: webhookUrl.trim() || null,
-          ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
-          webhook_events: webhookEvents,
-        }),
+        body: JSON.stringify(payload),
       })
-      if (reoptimizeExisting) {
-        const reopt = await apiRequest<{ updated_count: number }>('/dashboard/images/reoptimize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ organization_id: activeOrganization.id }),
-        })
-        await loadDashboard(activeOrganization.id)
-        setToast(
-          `Settings saved and ${reopt.updated_count} image${reopt.updated_count === 1 ? '' : 's'} converted to ${autoConvertFormat.toUpperCase()} (${clampedQuality}%).`,
-        )
-      } else {
-        await loadDashboard(activeOrganization.id)
-        setToast('Workspace control plane settings saved.')
-      }
+      await loadDashboard(activeOrganization.id)
+      setToast('Workspace control plane settings saved.')
     } catch (saveError) {
       setToast(saveError instanceof Error ? saveError.message : 'Unable to save settings.')
     } finally {
       setSaving(false)
+    }
+  }
+
+  /** Independent action #2: Persist unsaved settings (if any) and convert existing images with fresh versioned URLs. */
+  const saveAndReoptimizeExisting = async () => {
+    if (!activeOrganization || reoptimizing || saving) return
+    setReoptimizing(true)
+    const { clampedWidth, clampedHeight, clampedQuality, payload } = buildSettingsRequestBody()
+    try {
+      if (settingsDirty) {
+        await apiRequest('/dashboard/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+      }
+
+      const reoptPayload = {
+        organization_id: activeOrganization.id,
+        auto_convert_format: autoConvertFormat,
+        compression_quality: clampedQuality,
+        lossless,
+        max_width: clampedWidth,
+        max_height: clampedHeight,
+        strip_exif: stripExif,
+        generate_variants: generateVariants,
+      }
+
+      const reopt = await apiRequest<{ updated_count: number }>('/dashboard/images/reoptimize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(reoptPayload),
+      })
+      await loadDashboard(activeOrganization.id)
+      setToast(
+        `${settingsDirty ? 'Settings saved and ' : ''}${reopt.updated_count} image${reopt.updated_count === 1 ? '' : 's'} converted to ${autoConvertFormat.toUpperCase()} (${lossless ? 'Lossless' : `${clampedQuality}%`}).`,
+      )
+    } catch (reoptError) {
+      await loadDashboard(activeOrganization.id).catch(() => undefined)
+      const msg = reoptError instanceof Error ? reoptError.message : 'Unable to convert existing images.'
+      setToast(msg.includes('405') || msg.includes('Method Not Allowed')
+        ? 'Settings saved, but the remote API server needs the updated /v1/dashboard/images/reoptimize route deployed.'
+        : msg)
+    } finally {
+      setReoptimizing(false)
     }
   }
 
@@ -1150,10 +1219,11 @@ function App({ user }: DashboardProps) {
               setDeleteOrgConfirmInput={setDeleteOrgConfirmInput}
               deleteOrganization={() => void deleteWorkspaceOrganization()}
               saving={saving}
+              reoptimizing={reoptimizing}
               settingsDirty={settingsDirty}
               imageCount={activeImages.length}
-              saveSettings={() => void saveSettings(false)}
-              saveAndReoptimize={() => void saveSettings(true)}
+              saveSettings={() => void saveSettingsOnly()}
+              saveAndReoptimize={() => void saveAndReoptimizeExisting()}
             />
           )}
           {activeView !== 'organizations' && !activeOrganization && (
@@ -1506,6 +1576,11 @@ function PanelHeading({
 function PageWatermark() {
   return (
     <div className="page-watermark" aria-hidden="true">
+      <div className="milky-orange-backdrop">
+        <span className="orange-oval-spot spot-1" />
+        <span className="orange-oval-spot spot-2" />
+        <span className="orange-oval-spot spot-3" />
+      </div>
       <img src="/denivapx-logo.png" alt="" />
     </div>
   )
@@ -1677,6 +1752,64 @@ function OverviewPage({
         </section>
       )}
 
+      {metering?.cache_stats && (
+        <section className="panel metering-panel" style={{ marginBottom: 22 }}>
+          <PanelHeading
+            icon={ShieldCheck}
+            eyebrow="Multi-layer delivery optimization"
+            title="Intelligent cache & R2 request reduction"
+            action={
+              <span className="live-label">
+                <span className="status-dot" /> {metering.cache_stats.cache_hit_ratio.toFixed(1)}% hit ratio
+              </span>
+            }
+          />
+          <div className="metering-grid">
+            <div className="metering-cell">
+              <span>cache_hit_ratio</span>
+              <strong className="accent">{metering.cache_stats.cache_hit_ratio.toFixed(1)}%</strong>
+              <small>
+                {metering.cache_stats.cache_hits.toLocaleString()} hits ({metering.cache_stats.app_cache_hits} app ·{' '}
+                {metering.cache_stats.edge_304_hits} edge 304) / {metering.cache_stats.total_image_requests.toLocaleString()} reqs
+              </small>
+            </div>
+            <div className="metering-cell">
+              <span>r2_get_operations</span>
+              <strong>{metering.cache_stats.r2_get_operations.toLocaleString()}</strong>
+              <small>
+                {metering.cache_stats.cache_misses.toLocaleString()} misses ·{' '}
+                {metering.cache_stats.coalesced_requests.toLocaleString()} concurrent reads coalesced
+              </small>
+            </div>
+            <div className="metering-cell">
+              <span>bytes_offloaded</span>
+              <strong className="accent">{formatBytes(metering.cache_stats.bytes_served_from_cache)}</strong>
+              <small>
+                Retrieved from R2: {formatBytes(metering.cache_stats.bytes_retrieved_from_r2)} · RAM:{' '}
+                {formatBytes(metering.cache_stats.app_cache_bytes)} ({metering.cache_stats.app_cache_entries} entries)
+              </small>
+            </div>
+            <div className="metering-cell">
+              <span>delivery_latency</span>
+              <strong>{metering.cache_stats.avg_delivery_time_ms.toFixed(2)} ms</strong>
+              <small>
+                Invalidations: {metering.cache_stats.cache_invalidations.toLocaleString()} · Cache errors:{' '}
+                {metering.cache_stats.cache_errors}
+              </small>
+            </div>
+          </div>
+          <div className="rate-card-strip">
+            <span>
+              Public delivery path: <b>Browser Cache (1yr immutable)</b> → <b>Cloudflare CDN</b> →{' '}
+              <b>App LRU Cache</b> → <b>Cloudflare R2 (miss only)</b>
+            </span>
+            <span>
+              Private assets: <b>No public CDN caching</b> · Tenant-isolated auth keys
+            </span>
+          </div>
+        </section>
+      )}
+
       <div className="dashboard-grid">
         {isAdmin && !organization ? (
           <section className="panel panel-large">
@@ -1824,10 +1957,11 @@ function StatCard({
 }
 
 function AssetRow({ image, onPreview }: { image: ImageRecord; onPreview: () => void }) {
+  const previewThumbUrl = image.variants?.find((v) => v.name === 'thumb')?.url ?? image.url
   return (
     <div className="asset-row">
       <button type="button" className="asset-row-trigger" onClick={onPreview}>
-        <img className="asset-thumb" src={image.url} alt="" />
+        <img className="asset-thumb" src={previewThumbUrl} alt="" loading="lazy" />
         <div>
           <strong>{image.filename}</strong>
           <span>
@@ -1920,7 +2054,12 @@ function ImagesPage({
                     onClick={() => onPreviewImage(image)}
                     aria-label={`Preview ${image.filename}`}
                   >
-                    <img className="asset-thumb large" src={image.url} alt="" />
+                    <img
+                      className="asset-thumb large"
+                      src={image.variants?.find((v) => v.name === 'thumb')?.url ?? image.url}
+                      alt=""
+                      loading="lazy"
+                    />
                   </button>
                   <div>
                     <button
@@ -2549,6 +2688,7 @@ function SettingsPage(props: {
   setDeleteOrgConfirmInput: (v: string) => void
   deleteOrganization: () => void
   saving: boolean
+  reoptimizing: boolean
   settingsDirty: boolean
   imageCount: number
   saveSettings: () => void
@@ -2556,6 +2696,16 @@ function SettingsPage(props: {
 }) {
   const uploadMegabytes = Math.round(props.maxUploadBytes / 1024 ** 2)
   const storageGigabytes = Math.round(props.storageLimitBytes / 1024 ** 3)
+  const customDomainHost = (() => {
+    if (!props.customDomain.trim()) return ''
+    try {
+      return new URL(props.customDomain.trim()).hostname.toLowerCase()
+    } catch {
+      return ''
+    }
+  })()
+  const isR2DevDomain = customDomainHost === 'r2.dev' || customDomainHost.endsWith('.r2.dev')
+  const hasProductionCdnDomain = Boolean(customDomainHost && !isR2DevDomain)
 
   const toggleWebhookEvent = (ev: WebhookEventType) => {
     if (props.webhookEvents.includes(ev)) {
@@ -2576,8 +2726,9 @@ function SettingsPage(props: {
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               {props.settingsDirty && <span className="unsaved-pill">Unsaved changes</span>}
               <button
+                type="button"
                 className={`button ${props.settingsDirty ? 'button-accent' : 'button-dark'}`}
-                disabled={props.saving}
+                disabled={props.saving || props.reoptimizing}
                 onClick={props.saveSettings}
               >
                 {props.saving ? 'Saving…' : 'Save changes'}
@@ -2757,27 +2908,50 @@ function SettingsPage(props: {
             <PanelHeading icon={Globe} eyebrow="Edge delivery" title="Custom domain & Cache-Control" />
             <div className="form-stack">
               <label className="field">
-                <span>Custom delivery base URL</span>
+                <span>Custom delivery base URL (Cloudflare CDN domain)</span>
                 <input
                   type="url"
                   placeholder="https://cdn.example.com"
                   value={props.customDomain}
                   onChange={(e) => props.setCustomDomain(e.target.value)}
                 />
-                <small>Optional HTTPS origin used when generating image and variant delivery URLs.</small>
+                <small>Attach a Cloudflare custom domain to your R2 bucket for edge caching without repeated R2 GETs.</small>
               </label>
+              {isR2DevDomain && (
+                <div className="cdn-mode-banner" role="alert">
+                  <AlertTriangle size={14} />
+                  <span>
+                    <b>r2.dev development URL detected.</b> Public <code>r2.dev</code> URLs are rate-limited and do not
+                    provide production Cloudflare CDN edge caching. Connect a custom domain (e.g.{' '}
+                    <code>https://cdn.yourdomain.com</code>) for full edge cache offloading.
+                  </span>
+                </div>
+              )}
+              {hasProductionCdnDomain && (
+                <div className="cdn-mode-banner optimal">
+                  <CheckCircle2 size={14} />
+                  <span>
+                    <b>Cloudflare Custom Domain CDN active ({customDomainHost}).</b> Versioned public URLs emit{' '}
+                    <code>Cache-Control: public, max-age={props.cacheControlTtlSeconds}, immutable</code> and{' '}
+                    <code>Cloudflare-CDN-Cache-Control</code> headers.
+                  </span>
+                </div>
+              )}
               <label className="field">
-                <span>Default Cache-Control / Edge TTL</span>
+                <span>Default Cache-Control / Edge TTL (immutable public URLs)</span>
                 <select
                   value={props.cacheControlTtlSeconds}
                   onChange={(e) => props.setCacheControlTtlSeconds(Number(e.target.value))}
                 >
-                  <option value={3600}>1 hour (3600s)</option>
-                  <option value={86400}>24 hours (86400s)</option>
+                  <option value={31536000}>1 year immutable (31536000s — recommended)</option>
                   <option value={604800}>7 days (604800s)</option>
-                  <option value={31536000}>1 year immutable (31536000s)</option>
+                  <option value={86400}>24 hours (86400s)</option>
+                  <option value={3600}>1 hour (3600s)</option>
                 </select>
-                <small>Edge 304 ETag hits do not increment origin read_ops.</small>
+                <small>
+                  Versioned public URLs (<code>?v=hash</code>) cache as immutable for 1 year. Private signed URLs always
+                  emit <code>private</code> + <code>CDN-Cache-Control: no-store</code>.
+                </small>
               </label>
             </div>
           </section>
@@ -3233,16 +3407,19 @@ function SettingsPage(props: {
               <button
                 type="button"
                 className="button button-light"
-                disabled={props.saving}
+                disabled={props.reoptimizing || props.saving}
                 onClick={props.saveAndReoptimize}
               >
-                <RefreshCw size={14} /> Save & convert {props.imageCount} existing image{props.imageCount === 1 ? '' : 's'}
+                <RefreshCw size={14} className={props.reoptimizing ? 'spin-icon' : ''} />{' '}
+                {props.reoptimizing
+                  ? `Converting ${props.imageCount} image${props.imageCount === 1 ? '' : 's'}…`
+                  : `Save & convert ${props.imageCount} existing image${props.imageCount === 1 ? '' : 's'}`}
               </button>
             )}
             <button
               type="button"
               className={`button ${props.settingsDirty ? 'button-accent' : 'button-dark'}`}
-              disabled={props.saving}
+              disabled={props.saving || props.reoptimizing}
               onClick={props.saveSettings}
             >
               {props.saving ? 'Saving…' : 'Save changes'}

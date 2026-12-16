@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
+import { getImageDeliveryCache } from '@/lib/image-cache'
+
 import {
   appendAuditLog,
   deleteImageBlobs,
@@ -47,6 +49,7 @@ export async function DELETE(
   syncStorageTimeWeight(org.id)
   store.images.delete(imageId)
   deleteImageBlobs(imageId)
+  getImageDeliveryCache().invalidateImage(org.id, imageId)
 
   appendAuditLog(org.id, user, 'image.deleted', `Deleted image "${image.filename}" (${image.id})`)
   void dispatchWebhook(org, 'image.deleted', { image_id: image.id, filename: image.filename })
