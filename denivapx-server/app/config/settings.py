@@ -17,13 +17,17 @@ class Settings(BaseSettings):
     storage_root: Path = Field(default=Path("./storage"), validate_default=True)
     max_upload_bytes: int = 10 * 1024 * 1024
     max_bulk_upload_files: int = 20
-    allowed_extensions: str = "jpg,jpeg,png,gif,webp"
+    allowed_extensions: str = "jpg,jpeg,png,gif,webp,avif"
     r2_account_id: str | None = None
     r2_access_key_id: str | None = None
     r2_secret_access_key: str | None = None
     r2_bucket_name: str | None = None
     r2_endpoint_url: str | None = None
     r2_public_base_url: str | None = None
+    dvx_cdn_base_url: str | None = None
+    dvx_edge_telemetry_secret: str | None = None
+    cache_control_immutable: str = "public, max-age=31536000, immutable"
+    cache_control_revalidate: str = "public, max-age=3600, s-maxage=86400"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -48,8 +52,18 @@ class Settings(BaseSettings):
         )
 
     @property
+    def effective_cdn_base_url(self) -> str | None:
+        raw = self.dvx_cdn_base_url or self.r2_public_base_url
+        return raw.strip().rstrip("/") if raw and raw.strip() else None
+
+    @property
     def allowed_extension_set(self) -> set[str]:
         return {item.strip().lower().lstrip(".") for item in self.allowed_extensions.split(",") if item.strip()}
+
+    def cache_control_for(self, cache_mode: str = "immutable") -> str:
+        if cache_mode == "revalidate":
+            return self.cache_control_revalidate
+        return self.cache_control_immutable
 
 
 @lru_cache

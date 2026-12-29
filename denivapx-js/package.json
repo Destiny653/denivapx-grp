@@ -1,10 +1,22 @@
 {
   "name": "denivapx",
-  "version": "0.1.0",
-  "description": "Type-safe JavaScript and TypeScript SDK for Denivapx",
+  "version": "0.2.0",
+  "description": "Type-safe JavaScript and TypeScript SDK for Denivapx with CDN delivery, immutable object keys, signed URLs, and edge telemetry",
   "type": "module",
   "sideEffects": false,
-  "files": ["dist"],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "denivapx",
+    "images",
+    "cdn",
+    "sdk",
+    "typescript",
+    "edge-cache"
+  ],
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,7 +32,9 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/sdk.test.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "license": "MIT",
   "publishConfig": {

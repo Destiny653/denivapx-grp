@@ -4,6 +4,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { getImageDeliveryCache } from '@/lib/image-cache'
 import { processImageUpload } from '@/lib/image-processor'
 import {
+  buildObjectKey,
   checkWriteBudgetAndQuota,
   deleteImageBlobs,
   dispatchWebhook,
@@ -13,6 +14,7 @@ import {
   incrementWriteOp,
   recordRequestEvent,
   requireApiKey,
+  resolveCacheControl,
   saveStoreState,
   sha256Hex,
   slugify,
@@ -192,6 +194,7 @@ export async function PATCH(
           : processed.filename
 
     const contentHash = crypto.createHash('sha256').update(processed.bytes).digest('hex').slice(0, 12)
+    const cacheMode = image.cache_mode || org.cache_mode || 'immutable'
     image.filename = resolvedFilename
     image.original_filename = validated.filename
     image.original_content_type = validated.contentType
@@ -203,10 +206,14 @@ export async function PATCH(
     image.content_type = processed.contentType
     image.etag = `"${sha256Hex(`${image.id}:${contentHash}:${processed.optimizedSizeBytes}:${processed.contentType}`).slice(0, 24)}"`
     image.version = contentHash
+    image.cache_mode = cacheMode
+    image.cache_control = resolveCacheControl(org, cacheMode)
+    image.object_key = buildObjectKey(org.id, image.id, contentHash, resolvedFilename, processed.contentType)
     image.data = processed.bytes
     image.sourceData = validated.bytes
     image.variants = processed.variants.map((v) => ({
       name: v.name,
+      object_key: buildObjectKey(org.id, image.id, contentHash, resolvedFilename, v.content_type, v.name),
       width: v.width,
       height: v.height,
       size_bytes: v.size_bytes,
@@ -232,6 +239,13 @@ export async function PATCH(
   recordRequestEvent(auth.organizationId, 'PATCH', `/v1/images/${imageId}`, 200, performance.now() - startedAt)
   saveStoreState()
   return NextResponse.json(toImageResponse(image, getRequestOrigin(request), org))
+}
+
+export async function PUT(
+  request: NextRequest,
+  context: { params: Promise<{ imageId: string }> },
+) {
+  return PATCH(request, context)
 }
 
 export async function DELETE(

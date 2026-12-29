@@ -1,10 +1,17 @@
 import type {
   BulkDeleteResult,
   DenivapxOptions,
+  EdgeTelemetryEvent,
+  EdgeTelemetryResult,
   Image,
+  ImageCacheMode,
   ImageUpdateInput,
   ImageUploadInput,
   ImageVariant,
+  ImageVariantName,
+  ListImagesOptions,
+  SignedUrlResult,
+  SignUrlOptions,
 } from "./types.js";
 import { DenivapxError } from "./types.js";
 
@@ -15,27 +22,53 @@ const runtimeEnv = (globalThis as { process?: { env?: Record<string, string | un
 
 type ApiImageVariant = {
   name: string;
+  object_key?: string | null;
   width: number;
   height: number;
   size_bytes: number;
   content_type: string;
   url: string;
+  cdn_url?: string | null;
+  origin_url?: string | null;
 };
 
 type ApiImage = {
   id: string;
+  object_key?: string | null;
   filename: string;
   title?: string | null;
   description?: string | null;
   content_type: string;
   size_bytes: number;
   original_size_bytes?: number | null;
+  savings_pct?: number;
   width?: number | null;
   height?: number | null;
   exif_stripped?: boolean;
+  etag?: string | null;
+  version?: string | null;
+  cache_mode?: ImageCacheMode;
+  cache_control?: string | null;
   variants?: ApiImageVariant[];
   url: string;
+  cdn_url?: string | null;
+  origin_url?: string | null;
   created_at: string;
+};
+
+type ApiSignedUrl = {
+  url: string;
+  cdn_url?: string | null;
+  origin_url?: string | null;
+  object_key?: string | null;
+  expires_at: string;
+};
+
+type ApiEdgeTelemetryResult = {
+  accepted: number;
+  cache_hits: number;
+  origin_reads: number;
+  egress_bytes_unmetered: number;
 };
 
 type ApiBulkDeleteResponse = {
@@ -47,28 +80,39 @@ type ApiBulkDeleteResponse = {
 function toVariant(payload: ApiImageVariant): ImageVariant {
   return {
     name: payload.name,
+    objectKey: payload.object_key ?? null,
     width: payload.width,
     height: payload.height,
     sizeBytes: payload.size_bytes,
     contentType: payload.content_type,
     url: payload.url,
+    cdnUrl: payload.cdn_url ?? null,
+    originUrl: payload.origin_url ?? null,
   };
 }
 
 function toImage(payload: ApiImage): Image {
   return {
     id: payload.id,
+    objectKey: payload.object_key ?? null,
     filename: payload.filename,
     title: payload.title ?? null,
     description: payload.description ?? null,
     contentType: payload.content_type,
     sizeBytes: payload.size_bytes,
     originalSizeBytes: payload.original_size_bytes ?? null,
+    savingsPct: payload.savings_pct ?? 0,
     width: payload.width ?? null,
     height: payload.height ?? null,
     ...(payload.exif_stripped !== undefined ? { exifStripped: payload.exif_stripped } : {}),
+    etag: payload.etag ?? null,
+    version: payload.version ?? null,
+    cacheMode: payload.cache_mode === "revalidate" ? "revalidate" : "immutable",
+    cacheControl: payload.cache_control ?? null,
     ...(Array.isArray(payload.variants) ? { variants: payload.variants.map(toVariant) } : {}),
     url: payload.url,
+    cdnUrl: payload.cdn_url ?? null,
+    originUrl: payload.origin_url ?? null,
     createdAt: payload.created_at,
   };
 }
@@ -88,10 +132,14 @@ export class ImagesResource {
     form.append("file", toBlob(input.file, contentType), input.filename);
     if (input.title !== undefined) form.append("title", input.title);
     if (input.description !== undefined) form.append("description", input.description);
+    if (input.cacheMode !== undefined) form.append("cache_mode", input.cacheMode);
     return toImage(await this.client.request<ApiImage>("/v1/images", { method: "POST", body: form }));
   }
 
-  async uploadMany(inputs: readonly ImageUploadInput[], metadata: { title?: string; description?: string } = {}): Promise<Image[]> {
+  async uploadMany(
+    inputs: readonly ImageUploadInput[],
+    metadata: { title?: string; description?: string; cacheMode?: ImageCacheMode } = {},
+  ): Promise<Image[]> {
     if (inputs.length === 0) throw new Error("uploadMany requires at least one image");
     const form = new FormData();
     for (const input of inputs) {
@@ -100,12 +148,17 @@ export class ImagesResource {
     }
     if (metadata.title !== undefined) form.append("title", metadata.title);
     if (metadata.description !== undefined) form.append("description", metadata.description);
+    if (metadata.cacheMode !== undefined) form.append("cache_mode", metadata.cacheMode);
     const payload = await this.client.request<ApiImage[]>("/v1/images/bulk", { method: "POST", body: form });
     return payload.map(toImage);
   }
 
-  async list(): Promise<Image[]> {
-    const payload = await this.client.request<ApiImage[]>("/v1/images");
+  async list(options: ListImagesOptions = {}): Promise<Image[]> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.offset !== undefined) params.set("offset", String(options.offset));
+    const query = params.toString();
+    const payload = await this.client.request<ApiImage[]>(`/v1/images${query ? `?${query}` : ""}`);
     return payload.map(toImage);
   }
 
@@ -116,8 +169,28 @@ export class ImagesResource {
   }
 
   /**
-   * Update an existing image's metadata (`title`, `description`, `filename`) and/or replace its file.
-   * When replacing `file`, the image is re-converted (default `.webp`), cache-invalidated, and assigned a new version URL.
+   * Atomically replaces an image under a new immutable objectKey (PUT /v1/images/:id)
+   * so CDN caches serve the new asset immediately without requiring manual cache purges.
+   */
+  async replace(imageId: string, input: ImageUploadInput): Promise<Image> {
+    const cleaned = imageId.trim();
+    if (!cleaned) throw new Error("imageId is required");
+    const form = new FormData();
+    const contentType = input.contentType ?? "application/octet-stream";
+    form.append("file", toBlob(input.file, contentType), input.filename);
+    if (input.title !== undefined) form.append("title", input.title);
+    if (input.description !== undefined) form.append("description", input.description);
+    if (input.cacheMode !== undefined) form.append("cache_mode", input.cacheMode);
+    return toImage(
+      await this.client.request<ApiImage>(`/v1/images/${encodeURIComponent(cleaned)}`, {
+        method: "PUT",
+        body: form,
+      }),
+    );
+  }
+
+  /**
+   * Update an existing image's metadata (`title`, `description`, `filename`) and/or replace its file (PATCH /v1/images/:id).
    */
   async update(imageId: string, input: ImageUpdateInput): Promise<Image> {
     const cleaned = imageId.trim();
@@ -137,6 +210,7 @@ export class ImagesResource {
       if (input.title !== undefined) form.append("title", input.title ?? "");
       if (input.description !== undefined) form.append("description", input.description ?? "");
       if (input.filename !== undefined) form.append("filename", input.filename);
+      if (input.cacheMode !== undefined) form.append("cache_mode", input.cacheMode);
       return toImage(
         await this.client.request<ApiImage>(`/v1/images/${encodeURIComponent(cleaned)}`, {
           method: "PATCH",
@@ -157,6 +231,49 @@ export class ImagesResource {
         body: JSON.stringify(body),
       }),
     );
+  }
+
+  async sign(imageId: string, options: SignUrlOptions = {}): Promise<SignedUrlResult> {
+    const cleaned = imageId.trim();
+    if (!cleaned) throw new Error("imageId is required");
+    const body: Record<string, unknown> = {};
+    if (options.variant !== undefined) body.variant = options.variant;
+    if (options.ttlSeconds !== undefined) body.ttl_seconds = options.ttlSeconds;
+    const payload = await this.client.request<ApiSignedUrl>(`/v1/images/${encodeURIComponent(cleaned)}/sign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return {
+      url: payload.url,
+      cdnUrl: payload.cdn_url ?? null,
+      originUrl: payload.origin_url ?? null,
+      objectKey: payload.object_key ?? null,
+      expiresAt: payload.expires_at,
+    };
+  }
+
+  /**
+   * Resolves the best delivery URL for an image or variant, preferring the configured
+   * CDN domain and immutable objectKey when available.
+   */
+  getUrl(image: Image, options: { variant?: ImageVariantName | string; preferCdn?: boolean } = {}): string {
+    const preferCdn = options.preferCdn ?? true;
+    const targetVariant = options.variant
+      ? (image.variants ?? []).find((v) => v.name === options.variant)
+      : undefined;
+    if (targetVariant) {
+      if (preferCdn && targetVariant.cdnUrl) return targetVariant.cdnUrl;
+      if (preferCdn && this.client.cdnBaseUrl && targetVariant.objectKey) {
+        return `${this.client.cdnBaseUrl}/${targetVariant.objectKey.replace(/^\/+/, "")}`;
+      }
+      return preferCdn ? targetVariant.url : (targetVariant.originUrl ?? targetVariant.url);
+    }
+    if (preferCdn && image.cdnUrl) return image.cdnUrl;
+    if (preferCdn && this.client.cdnBaseUrl && image.objectKey) {
+      return `${this.client.cdnBaseUrl}/${image.objectKey.replace(/^\/+/, "")}`;
+    }
+    return preferCdn ? image.url : (image.originUrl ?? image.url);
   }
 
   /** Delete a single image by ID, or pass an array of IDs to delete multiple images in one go. */
@@ -190,7 +307,6 @@ export class ImagesResource {
         deletedCount: payload.deleted_count,
       };
     } catch (error) {
-      // Seamless fallback if targeting an older server without /v1/images/bulk/delete
       if (!(error instanceof DenivapxError) || (error.status !== 404 && error.status !== 405)) {
         throw error;
       }
@@ -225,8 +341,44 @@ export class ImagesResource {
   }
 }
 
+export class TelemetryResource {
+  constructor(private readonly client: Denivapx) {}
+
+  async reportEdgeEvents(
+    events: readonly EdgeTelemetryEvent[],
+    options: { edgeSecret?: string } = {},
+  ): Promise<EdgeTelemetryResult> {
+    if (events.length === 0) throw new Error("reportEdgeEvents requires at least one event");
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (options.edgeSecret) {
+      headers["X-DVX-Edge-Secret"] = options.edgeSecret;
+    }
+    const payload = await this.client.request<ApiEdgeTelemetryResult>("/v1/telemetry/edge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        events: events.map((ev) => ({
+          ...(ev.organizationId ? { organization_id: ev.organizationId } : {}),
+          ...(ev.objectKey ? { object_key: ev.objectKey } : {}),
+          cache_status: ev.cacheStatus,
+          ...(ev.count !== undefined ? { count: ev.count } : {}),
+          ...(ev.bytes !== undefined ? { bytes: ev.bytes } : {}),
+        })),
+      }),
+    });
+    return {
+      accepted: payload.accepted,
+      cacheHits: payload.cache_hits,
+      originReads: payload.origin_reads,
+      egressBytesUnmetered: payload.egress_bytes_unmetered,
+    };
+  }
+}
+
 export class Denivapx {
   readonly images: ImagesResource;
+  readonly telemetry: TelemetryResource;
+  readonly cdnBaseUrl: string | null;
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly timeoutMs: number;
@@ -234,7 +386,7 @@ export class Denivapx {
   constructor(options: DenivapxOptions = {}) {
     const resolvedToken = (options.token ?? runtimeEnv?.DENIVAPX_TOKEN ?? "").trim();
     if (!resolvedToken) {
-      throw new Error("DENIVAPX_TOKEN is required (pass { token } or set process.env.DENIVAPX_TOKEN)");
+      throw new Error("Denivapx token is required (pass { token } or set process.env.DENIVAPX_TOKEN)");
     }
     this.token = resolvedToken;
     const resolvedBaseUrl = (options.baseUrl ?? runtimeEnv?.DENIVAPX_BASE_URL ?? "").trim();
@@ -242,11 +394,14 @@ export class Denivapx {
       throw new Error("DENIVAPX_BASE_URL is required (pass { baseUrl } or set process.env.DENIVAPX_BASE_URL)");
     }
     this.baseUrl = resolvedBaseUrl.replace(/\/$/, "");
+    const resolvedCdnBase = options.cdnBaseUrl ?? runtimeEnv?.DENIVAPX_CDN_BASE_URL ?? runtimeEnv?.DVX_CDN_BASE_URL;
+    this.cdnBaseUrl = resolvedCdnBase ? resolvedCdnBase.replace(/\/+$/, "") : null;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.images = new ImagesResource(this);
+    this.telemetry = new TelemetryResource(this);
   }
 
-  /** Create a client directly from `DENIVAPX_TOKEN` and `DENIVAPX_BASE_URL` environment variables. */
+  /** Create a client directly from `DENIVAPX_TOKEN`, `DENIVAPX_BASE_URL`, and optional `DENIVAPX_CDN_BASE_URL`. */
   static fromEnv(overrides: DenivapxOptions = {}): Denivapx {
     return new Denivapx(overrides);
   }
@@ -261,8 +416,16 @@ export class Denivapx {
       const response = await fetch(`${this.baseUrl}${path}`, { ...init, headers, signal: controller.signal });
       if (!response.ok) {
         let details: unknown;
-        try { details = await response.json(); } catch { details = await response.text(); }
-        throw new DenivapxError(`Denivapx request failed with ${response.status}`, response.status, details);
+        let code: string | null = null;
+        try {
+          details = await response.json();
+          if (details && typeof details === "object" && "code" in details && typeof details.code === "string") {
+            code = details.code;
+          }
+        } catch {
+          details = await response.text();
+        }
+        throw new DenivapxError(`Denivapx request failed with ${response.status}`, response.status, details, code);
       }
       if (response.status === 204) return undefined as T;
       return (await response.json()) as T;
@@ -279,9 +442,16 @@ export function createDenivapx(options: DenivapxOptions = {}): Denivapx {
 export type {
   BulkDeleteResult,
   DenivapxOptions,
+  EdgeTelemetryEvent,
+  EdgeTelemetryResult,
   Image,
+  ImageCacheMode,
   ImageUpdateInput,
   ImageUploadInput,
   ImageVariant,
+  ImageVariantName,
+  ListImagesOptions,
+  SignedUrlResult,
+  SignUrlOptions,
 } from "./types.js";
 export { DenivapxError } from "./types.js";

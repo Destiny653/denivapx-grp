@@ -11,6 +11,7 @@ export type DvxStorageDriver = 'DVX_OBJECT_STORE' | 'DVX_LOCAL_FS'
 export type DvxErrorCode = 'DVX_QUOTA_EXCEEDED' | 'DVX_SPEND_CAP_REACHED' | 'DVX_ORIGIN_FORBIDDEN'
 export type WriteOpKind = 'upload' | 'multipart_init' | 'multipart_part' | 'multipart_complete' | 'copy' | 'list'
 export type ReadOpKind = 'fetch' | 'head' | 'transform_origin_read'
+export type CacheMode = 'immutable' | 'revalidate'
 export type WebhookEventType = 'image.uploaded' | 'image.deleted' | 'storage.threshold_reached' | 'workspace.updated'
 
 export type UserRecord = {
@@ -50,6 +51,7 @@ export type WorkspacePolicy = {
   require_signed_urls: boolean
   url_ttl_seconds: number
   cache_control_ttl_seconds: number
+  cache_mode?: CacheMode
   // Storage & lifecycle
   storage_driver: DvxStorageDriver
   object_store_endpoint: string | null
@@ -88,6 +90,7 @@ export type ApiKeyRecord = {
 
 export type StoredImageVariant = {
   name: 'thumb' | 'medium'
+  object_key?: string
   width: number
   height: number
   size_bytes: number
@@ -98,6 +101,7 @@ export type StoredImageVariant = {
 export type StoredImageRecord = {
   id: string
   organization_id: string
+  object_key?: string
   filename: string
   original_filename?: string
   original_content_type?: string
@@ -111,6 +115,8 @@ export type StoredImageRecord = {
   content_type: string
   etag: string
   version?: string
+  cache_mode?: CacheMode
+  cache_control?: string
   created_at: string
   data: Uint8Array
   sourceData?: Uint8Array
@@ -134,6 +140,7 @@ export type MonthlyMeteringRecord = {
   write_ops: Record<WriteOpKind, number>
   read_ops: Record<ReadOpKind, number>
   edge_cache_hits: number
+  egress_bytes_unmetered?: number
   threshold_alert_sent: boolean
 }
 
@@ -458,6 +465,8 @@ export function getConfig() {
     maxBulkUploadFiles: Number.isFinite(maxBulkRaw) && maxBulkRaw > 0 ? maxBulkRaw : 20,
     allowedExtensions: allowedExtensions.length > 0 ? allowedExtensions : ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif'],
     baseUrl: (process.env.DENIVAPX_BASE_URL || '').trim().replace(/\/+$/, ''),
+    cdnBaseUrl: (process.env.DVX_CDN_BASE_URL || process.env.DENIVAPX_CDN_BASE_URL || '').trim().replace(/\/+$/, ''),
+    edgeTelemetrySecret: (process.env.DVX_EDGE_TELEMETRY_SECRET || '').trim(),
     storageDriver,
     rateCard: {
       storage_gb_month_usd: parsePositiveNumber(process.env.DVX_OVERAGE_RATE_STORAGE_GB_MONTH, 0.015),
@@ -491,6 +500,7 @@ export function defaultWorkspacePolicy(): WorkspacePolicy {
     require_signed_urls: false,
     url_ttl_seconds: 3600,
     cache_control_ttl_seconds: 31_536_000,
+    cache_mode: 'immutable',
     storage_driver: config.storageDriver,
     object_store_endpoint: null,
     object_store_bucket: null,
@@ -909,10 +919,17 @@ export function incrementReadOp(organizationId: string, kind: ReadOpKind, count 
   saveStoreState()
 }
 
-export function incrementEdgeCacheHit(organizationId: string) {
+export function incrementEdgeCacheHit(organizationId: string, count = 1, bytes = 0) {
   const record = getOrCreateMeteringRecord(organizationId)
-  record.edge_cache_hits += 1
+  record.edge_cache_hits += Math.max(0, Math.round(count))
+  record.egress_bytes_unmetered = (record.egress_bytes_unmetered || 0) + Math.max(0, Math.round(bytes))
   saveStoreState()
+}
+
+export function addUnmeteredEgress(organizationId: string, bytes: number) {
+  if (!bytes || bytes <= 0) return
+  const record = getOrCreateMeteringRecord(organizationId)
+  record.egress_bytes_unmetered = (record.egress_bytes_unmetered || 0) + Math.round(bytes)
 }
 
 export function computeOrganizationMetering(org: OrganizationRecord) {
@@ -964,7 +981,8 @@ export function computeOrganizationMetering(org: OrganizationRecord) {
     read_ops_limit: org.monthly_read_ops_limit,
     read_ops_breakdown: { ...record.read_ops },
     edge_cache_hits: record.edge_cache_hits + cacheStats.app_cache_hits,
-    egress_bytes_unmetered: 0,
+    edge_cache_hit_ratio_pct: cacheStats.cache_hit_ratio,
+    egress_bytes_unmetered: record.egress_bytes_unmetered || 0,
     cache_stats: cacheStats,
     rate_card: config.rateCard,
     estimated_cost: {
@@ -1190,6 +1208,152 @@ export function getWorkspace(
   return { organization: org, oneTimeKey: secret }
 }
 
+function extensionFromFilenameOrType(filename: string, contentType: string): string {
+  const dot = filename.lastIndexOf('.')
+  if (dot > 0 && dot < filename.length - 1) {
+    const ext = filename.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (ext) return ext
+  }
+  const map: Record<string, string> = {
+    'image/webp': 'webp',
+    'image/avif': 'avif',
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/gif': 'gif',
+  }
+  return map[contentType.toLowerCase()] || 'webp'
+}
+
+export function buildObjectKey(
+  organizationId: string,
+  imageId: string,
+  versionOrHash: string,
+  filename: string,
+  contentType: string,
+  variantName?: string | null,
+): string {
+  const hash = versionOrHash.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'v1'
+  const ext = extensionFromFilenameOrType(filename, contentType)
+  const suffix = variantName ? `_${variantName}` : ''
+  return `${organizationId}/${imageId}-${hash}${suffix}.${ext}`
+}
+
+export function resolveImageObjectKey(
+  image: StoredImageRecord,
+  variant?: StoredImageVariant | null,
+): string {
+  if (variant?.object_key) return variant.object_key
+  if (!variant && image.object_key) return image.object_key
+  const version = image.version || image.etag.replace(/"/g, '').slice(0, 12) || 'v1'
+  return buildObjectKey(
+    image.organization_id,
+    image.id,
+    version,
+    image.filename,
+    variant ? variant.content_type : image.content_type,
+    variant ? variant.name : null,
+  )
+}
+
+export function findImageByObjectKey(
+  rawKey: string,
+): { image: StoredImageRecord; variant: StoredImageVariant | null } | null {
+  const key = rawKey.replace(/^\/+/, '').trim()
+  if (!key) return null
+  const store = getStore()
+  for (const image of store.images.values()) {
+    const primaryKey = resolveImageObjectKey(image, null)
+    if (primaryKey === key) return { image, variant: null }
+    for (const variant of image.variants || []) {
+      const variantKey = resolveImageObjectKey(image, variant)
+      if (variantKey === key) return { image, variant }
+    }
+    const baseWithoutExt = primaryKey.replace(/\.[^.]+$/, '')
+    const extMatch = primaryKey.match(/\.[^.]+$/)
+    const ext = extMatch ? extMatch[0] : '.webp'
+    for (const vName of ['thumb', 'medium'] as const) {
+      if (`${baseWithoutExt}_${vName}${ext}` === key) {
+        const existing = image.variants?.find((v) => v.name === vName) ?? null
+        if (existing) return { image, variant: existing }
+        return {
+          image,
+          variant: {
+            name: vName,
+            object_key: key,
+            width: vName === 'thumb' ? Math.min(image.width || 320, 320) : Math.min(image.width || 800, 800),
+            height: image.height || 0,
+            size_bytes: 0,
+            content_type: image.content_type,
+            data: new Uint8Array(),
+          },
+        }
+      }
+    }
+  }
+  return null
+}
+
+export function resolveEffectiveCdnBaseUrl(org: OrganizationRecord | undefined): string | null {
+  if (org?.custom_domain && org.custom_domain.trim()) {
+    return org.custom_domain.trim().replace(/\/+$/, '')
+  }
+  const config = getConfig()
+  if (config.cdnBaseUrl) {
+    return config.cdnBaseUrl
+  }
+  return null
+}
+
+export function resolveCacheControl(
+  org: OrganizationRecord | undefined,
+  mode?: CacheMode,
+): string {
+  const effectiveMode: CacheMode = mode || org?.cache_mode || 'immutable'
+  const ttl = org ? org.cache_control_ttl_seconds : 31_536_000
+  if (org?.require_signed_urls) {
+    return `private, max-age=${Math.min(ttl, org.url_ttl_seconds)}`
+  }
+  if (effectiveMode === 'revalidate') {
+    return `public, max-age=3600, s-maxage=${Math.max(ttl, 86_400)}`
+  }
+  return `public, max-age=${ttl}, immutable`
+}
+
+export function buildOriginDeliveryUrl(
+  org: OrganizationRecord | undefined,
+  imageId: string,
+  origin: string,
+  variant: string | null = null,
+  versionTag?: string,
+): string {
+  const url = new URL(`${origin}/v1/images/${imageId}/file`)
+  if (variant) url.searchParams.set('variant', variant)
+  if (versionTag) url.searchParams.set('v', versionTag.replace(/"/g, '').slice(0, 12))
+  if (org?.require_signed_urls) {
+    const { exp, sig } = signDeliveryParams(imageId, variant, org.url_ttl_seconds)
+    url.searchParams.set('exp', String(exp))
+    url.searchParams.set('sig', sig)
+  }
+  return url.toString()
+}
+
+export function buildCdnDeliveryUrl(
+  org: OrganizationRecord | undefined,
+  objectKey: string,
+  imageId: string,
+  variant: string | null = null,
+): string | null {
+  const cdnBase = resolveEffectiveCdnBaseUrl(org)
+  if (!cdnBase) return null
+  const url = new URL(`${cdnBase}/${objectKey.replace(/^\/+/, '')}`)
+  if (org?.require_signed_urls) {
+    const { exp, sig } = signDeliveryParams(imageId, variant, org.url_ttl_seconds)
+    url.searchParams.set('exp', String(exp))
+    url.searchParams.set('sig', sig)
+  }
+  return url.toString()
+}
+
 export function buildDeliveryUrl(
   org: OrganizationRecord | undefined,
   imageId: string,
@@ -1222,13 +1386,22 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
       : 0
 
   const variantsEnabled = resolvedOrg ? resolvedOrg.generate_variants : true
+  const primaryObjectKey = resolveImageObjectKey(image, null)
+  const cacheMode: CacheMode = image.cache_mode || resolvedOrg?.cache_mode || 'immutable'
+  const cacheControl = image.cache_control || resolveCacheControl(resolvedOrg, cacheMode)
+  const primaryCdnUrl = buildCdnDeliveryUrl(resolvedOrg, primaryObjectKey, image.id, null)
+  const primaryOriginUrl = buildOriginDeliveryUrl(resolvedOrg, image.id, origin, null, version)
+
   const onDemandVariants: Array<{
     name: 'thumb' | 'medium'
+    object_key: string
     width: number
     height: number
     size_bytes: number
     content_type: string
     url: string
+    cdn_url: string | null
+    origin_url: string
   }> = []
   if (variantsEnabled && image.content_type !== 'image/gif' && image.width > 0 && image.height > 0) {
     const targets: Array<{ name: 'thumb' | 'medium'; maxWidth: number }> = [
@@ -1239,19 +1412,33 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
       if (image.width <= target.maxWidth && target.name !== 'thumb') continue
       const vWidth = Math.min(image.width, target.maxWidth)
       const vHeight = Math.max(1, Math.round(image.height * (vWidth / image.width)))
+      const varObjectKey = buildObjectKey(
+        image.organization_id,
+        image.id,
+        version,
+        image.filename,
+        image.content_type,
+        target.name,
+      )
+      const varCdnUrl = buildCdnDeliveryUrl(resolvedOrg, varObjectKey, image.id, target.name)
+      const varOriginUrl = buildOriginDeliveryUrl(resolvedOrg, image.id, origin, target.name, version)
       onDemandVariants.push({
         name: target.name,
+        object_key: varObjectKey,
         width: vWidth,
         height: vHeight,
         size_bytes: 0,
         content_type: image.content_type,
         url: buildDeliveryUrl(resolvedOrg, image.id, origin, target.name, version),
+        cdn_url: varCdnUrl,
+        origin_url: varOriginUrl,
       })
     }
   }
 
   return {
     id: image.id,
+    object_key: primaryObjectKey,
     filename: image.filename,
     title: image.title,
     description: image.description,
@@ -1262,8 +1449,13 @@ export function toImageResponse(image: StoredImageRecord, origin: string, org?: 
     width: image.width,
     height: image.height,
     exif_stripped: image.exif_stripped,
+    etag: image.etag,
     version,
+    cache_mode: cacheMode,
+    cache_control: cacheControl,
     url: buildDeliveryUrl(resolvedOrg, image.id, origin, null, version),
+    cdn_url: primaryCdnUrl,
+    origin_url: primaryOriginUrl,
     variants: onDemandVariants,
     created_at: image.created_at,
   }
@@ -1282,6 +1474,8 @@ function classifyCdnMode(customDomain: string | null): 'cloudflare_custom_domain
 
 export function serializeWorkspaceSettings(org: OrganizationRecord) {
   const config = getConfig()
+  const resolvedCacheMode: CacheMode = org.cache_mode || 'immutable'
+  const effectiveCdnBaseUrl = resolveEffectiveCdnBaseUrl(org)
   return {
     filename_strategy: org.filename_strategy,
     max_upload_bytes: org.max_upload_bytes,
@@ -1300,16 +1494,26 @@ export function serializeWorkspaceSettings(org: OrganizationRecord) {
     strip_exif: org.strip_exif,
     generate_variants: org.generate_variants,
     custom_domain: org.custom_domain,
-    cdn_cache_mode: classifyCdnMode(org.custom_domain),
+    effective_cdn_base_url: effectiveCdnBaseUrl,
+    cdn_env_configured: Boolean(config.cdnBaseUrl),
+    cdn_source: org.custom_domain
+      ? 'workspace_custom_domain'
+      : config.cdnBaseUrl
+        ? 'server_env'
+        : 'origin_fallback',
+    cdn_cache_mode: classifyCdnMode(effectiveCdnBaseUrl),
     allowed_origins: org.allowed_origins,
     enforce_origin_allowlist: org.enforce_origin_allowlist,
     require_signed_urls: org.require_signed_urls,
     url_ttl_seconds: org.url_ttl_seconds,
     cache_control_ttl_seconds: org.cache_control_ttl_seconds,
+    cache_mode: resolvedCacheMode,
+    effective_cache_control: resolveCacheControl(org, resolvedCacheMode),
     object_store_endpoint: org.object_store_endpoint,
     object_store_bucket: org.object_store_bucket,
     object_store_region: org.object_store_region,
     has_object_store_credentials: Boolean(org.object_store_access_key_hash && org.object_store_secret_hash),
+    has_edge_telemetry_secret: Boolean(config.edgeTelemetrySecret),
     retention_days: org.retention_days,
     capacity_policy: org.capacity_policy,
     alert_threshold_pct: org.alert_threshold_pct,

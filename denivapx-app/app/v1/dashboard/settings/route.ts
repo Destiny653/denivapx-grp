@@ -201,6 +201,13 @@ export async function PATCH(request: NextRequest) {
     org.cache_control_ttl_seconds = Math.round(val)
   }
 
+  if (body.cache_mode !== undefined) {
+    if (body.cache_mode !== 'immutable' && body.cache_mode !== 'revalidate') {
+      return NextResponse.json({ detail: 'Cache mode must be immutable or revalidate' }, { status: 422 })
+    }
+    org.cache_mode = body.cache_mode
+  }
+
   if (body.storage_driver !== undefined) {
     if (body.storage_driver !== 'DVX_OBJECT_STORE' && body.storage_driver !== 'DVX_LOCAL_FS') {
       return NextResponse.json({ detail: 'Storage driver must be DVX_OBJECT_STORE or DVX_LOCAL_FS' }, { status: 422 })
@@ -303,10 +310,12 @@ export async function PATCH(request: NextRequest) {
     org.id,
     user,
     'workspace.settings_updated',
-    `Updated workspace policies (${org.storage_driver}, ${org.auto_convert_format}, ${org.require_signed_urls ? 'signed URLs' : 'public URLs'})`,
+    `Updated workspace policies (${org.storage_driver}, ${org.auto_convert_format}, ${org.cache_mode || 'immutable'}, ${org.require_signed_urls ? 'signed URLs' : 'public URLs'})`,
     {
       storage_driver: org.storage_driver,
       auto_convert_format: org.auto_convert_format,
+      cache_mode: org.cache_mode || 'immutable',
+      cache_control_ttl_seconds: org.cache_control_ttl_seconds,
       require_signed_urls: org.require_signed_urls,
       enforce_origin_allowlist: org.enforce_origin_allowlist,
       storage_limit_bytes: org.storage_limit_bytes,

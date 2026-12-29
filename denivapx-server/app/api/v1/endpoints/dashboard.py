@@ -72,6 +72,12 @@ class ReoptimizeImagesRequest(BaseModel):
 def _serialize_settings(organization: OrganizationRecord) -> dict[str, object]:
     app_settings = get_settings()
     custom_domain = getattr(organization, "custom_domain", None)
+    effective_cdn = (custom_domain.strip().rstrip("/") if isinstance(custom_domain, str) and custom_domain.strip() else None) or app_settings.effective_cdn_base_url
+    cdn_source = (
+        "workspace_custom_domain"
+        if (isinstance(custom_domain, str) and custom_domain.strip())
+        else ("server_env" if app_settings.effective_cdn_base_url else "origin_fallback")
+    )
     return {
         "filename_strategy": organization.filename_strategy,
         "max_upload_bytes": organization.max_upload_bytes,
@@ -84,10 +90,16 @@ def _serialize_settings(organization: OrganizationRecord) -> dict[str, object]:
         "strip_exif": bool(getattr(organization, "strip_exif", True)),
         "generate_variants": bool(getattr(organization, "generate_variants", True)),
         "custom_domain": custom_domain,
-        "cdn_cache_mode": detect_cdn_cache_mode(custom_domain or app_settings.r2_public_base_url),
+        "effective_cdn_base_url": effective_cdn,
+        "cdn_env_configured": bool(app_settings.effective_cdn_base_url),
+        "cdn_source": cdn_source,
+        "cdn_cache_mode": detect_cdn_cache_mode(effective_cdn),
         "require_signed_urls": bool(getattr(organization, "require_signed_urls", False)),
         "url_ttl_seconds": int(getattr(organization, "url_ttl_seconds", 3600) or 3600),
         "cache_control_ttl_seconds": int(getattr(organization, "cache_control_ttl_seconds", 31_536_000) if getattr(organization, "cache_control_ttl_seconds", None) is not None else 31_536_000),
+        "cache_mode": "immutable",
+        "effective_cache_control": app_settings.cache_control_for("immutable"),
+        "has_edge_telemetry_secret": bool(app_settings.dvx_edge_telemetry_secret),
         "provider": "Cloudflare R2" if app_settings.r2_configured else "Local filesystem",
         "allowed_extensions": sorted(app_settings.allowed_extension_set),
     }

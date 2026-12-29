@@ -115,12 +115,18 @@ type WorkspaceSettings = {
   strip_exif: boolean
   generate_variants: boolean
   custom_domain: string | null
+  effective_cdn_base_url?: string | null
+  cdn_env_configured?: boolean
+  cdn_source?: 'workspace_custom_domain' | 'server_env' | 'origin_fallback'
   cdn_cache_mode?: CdnCacheMode
   allowed_origins: string[]
   enforce_origin_allowlist: boolean
   require_signed_urls: boolean
   url_ttl_seconds: number
   cache_control_ttl_seconds: number
+  cache_mode?: 'immutable' | 'revalidate'
+  effective_cache_control?: string
+  has_edge_telemetry_secret?: boolean
   object_store_endpoint: string | null
   object_store_bucket: string | null
   object_store_region: string | null
@@ -363,6 +369,7 @@ function App({ user }: DashboardProps) {
   const [requireSignedUrls, setRequireSignedUrls] = useState(false)
   const [urlTtlSeconds, setUrlTtlSeconds] = useState(3600)
   const [cacheControlTtlSeconds, setCacheControlTtlSeconds] = useState(31_536_000)
+  const [cacheMode, setCacheMode] = useState<'immutable' | 'revalidate'>('immutable')
   // Storage & lifecycle settings
   const [storageDriver, setStorageDriver] = useState<DvxStorageDriver>('DVX_OBJECT_STORE')
   const [objectStoreEndpoint, setObjectStoreEndpoint] = useState('')
@@ -420,6 +427,7 @@ function App({ user }: DashboardProps) {
       setRequireSignedUrls(typeof s.require_signed_urls === 'boolean' ? s.require_signed_urls : false)
       setUrlTtlSeconds(typeof s.url_ttl_seconds === 'number' ? s.url_ttl_seconds : 3600)
       setCacheControlTtlSeconds(typeof s.cache_control_ttl_seconds === 'number' ? s.cache_control_ttl_seconds : 31_536_000)
+      setCacheMode(s.cache_mode === 'revalidate' ? 'revalidate' : 'immutable')
       setStorageDriver(s.storage_driver ?? 'DVX_OBJECT_STORE')
       setObjectStoreEndpoint(s.object_store_endpoint ?? '')
       setObjectStoreBucket(s.object_store_bucket ?? '')
@@ -560,7 +568,13 @@ function App({ user }: DashboardProps) {
   }
 
   const selectOrganization = (organizationId: string) => {
-    if (organizationId !== activeOrgId) setOneTimeKey('')
+    if (organizationId !== activeOrgId) {
+      setOneTimeKey('')
+      setSearchTerm('')
+      setConfirmDeleteImageId(null)
+      setConfirmRevokeKeyId(null)
+      setPreviewImage(null)
+    }
     setActiveOrgId(organizationId)
     try {
       window.localStorage.setItem(ACTIVE_ORG_STORAGE_KEY, organizationId)
@@ -754,19 +768,35 @@ function App({ user }: DashboardProps) {
 
   const createOrganization = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    const trimmedName = newOrganizationName.trim()
+    if (!trimmedName) {
+      setToast('Enter an organization name.')
+      return
+    }
     setSaving(true)
     try {
       const created = await apiRequest<Organization & { one_time_key: string }>('/dashboard/organizations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newOrganizationName }),
+        body: JSON.stringify({ name: trimmedName }),
       })
       setOrganizationModalOpen(false)
       setNewOrganizationName('')
+      setSearchTerm('')
+      setConfirmDeleteImageId(null)
+      setConfirmRevokeKeyId(null)
+      setPreviewImage(null)
+      setActiveOrgId(created.id)
+      try {
+        window.localStorage.setItem(ACTIVE_ORG_STORAGE_KEY, created.id)
+      } catch {
+        // Ignore storage errors
+      }
       setOneTimeKey(created.one_time_key)
       setShowToken(true)
+      setActiveView('org-detail')
+      window.history.pushState({}, '', `/organizations/${created.id}`)
       await loadDashboard(created.id)
-      navigate('org-detail', created.id)
       setToast('Organization created with an initial API key. Copy it now.')
     } catch (createError) {
       setToast(createError instanceof Error ? createError.message : 'Unable to create organization.')
@@ -823,6 +853,7 @@ function App({ user }: DashboardProps) {
       requireSignedUrls !== (typeof s.require_signed_urls === 'boolean' ? s.require_signed_urls : false) ||
       urlTtlSeconds !== (typeof s.url_ttl_seconds === 'number' ? s.url_ttl_seconds : 3600) ||
       cacheControlTtlSeconds !== (typeof s.cache_control_ttl_seconds === 'number' ? s.cache_control_ttl_seconds : 31_536_000) ||
+      cacheMode !== (s.cache_mode === 'revalidate' ? 'revalidate' : 'immutable') ||
       storageDriver !== (s.storage_driver ?? 'DVX_OBJECT_STORE') ||
       objectStoreEndpoint.trim() !== (s.object_store_endpoint ?? '') ||
       objectStoreBucket.trim() !== (s.object_store_bucket ?? '') ||
@@ -857,6 +888,7 @@ function App({ user }: DashboardProps) {
     requireSignedUrls,
     urlTtlSeconds,
     cacheControlTtlSeconds,
+    cacheMode,
     storageDriver,
     objectStoreEndpoint,
     objectStoreBucket,
@@ -906,6 +938,7 @@ function App({ user }: DashboardProps) {
         require_signed_urls: requireSignedUrls,
         url_ttl_seconds: urlTtlSeconds,
         cache_control_ttl_seconds: cacheControlTtlSeconds,
+        cache_mode: cacheMode,
         storage_driver: storageDriver,
         object_store_endpoint: objectStoreEndpoint.trim() || null,
         object_store_bucket: objectStoreBucket.trim() || null,
@@ -1198,7 +1231,14 @@ function App({ user }: DashboardProps) {
               clearOneTimeKey={() => setOneTimeKey('')}
               autoConvertFormat={dashboard.settings?.auto_convert_format ?? autoConvertFormat ?? 'webp'}
               customDomain={dashboard.settings?.custom_domain ?? (customDomain || null)}
+              effectiveCdnBaseUrl={dashboard.settings?.effective_cdn_base_url ?? null}
+              cdnSource={dashboard.settings?.cdn_source ?? 'origin_fallback'}
+              hasEdgeTelemetrySecret={dashboard.settings?.has_edge_telemetry_secret ?? false}
               cdnCacheMode={dashboard.settings?.cdn_cache_mode ?? 'origin_direct'}
+              openDeliverySettings={() => {
+                setActiveSettingsTab('delivery')
+                navigate('settings')
+              }}
             />
           )}
           {activeView === 'settings' && activeOrganization && (
@@ -1246,6 +1286,14 @@ function App({ user }: DashboardProps) {
               setUrlTtlSeconds={setUrlTtlSeconds}
               cacheControlTtlSeconds={cacheControlTtlSeconds}
               setCacheControlTtlSeconds={setCacheControlTtlSeconds}
+              cacheMode={cacheMode}
+              setCacheMode={setCacheMode}
+              effectiveCacheControl={dashboard.settings?.effective_cache_control}
+              effectiveCdnBaseUrl={dashboard.settings?.effective_cdn_base_url ?? null}
+              cdnEnvConfigured={dashboard.settings?.cdn_env_configured ?? false}
+              cdnSource={dashboard.settings?.cdn_source ?? 'origin_fallback'}
+              hasEdgeTelemetrySecret={dashboard.settings?.has_edge_telemetry_secret ?? false}
+              copyText={copyText}
               storageDriver={storageDriver}
               setStorageDriver={setStorageDriver}
               objectStoreEndpoint={objectStoreEndpoint}
@@ -2471,18 +2519,29 @@ function OneTimeKey({
         <span>The server stores only its hash. Copy this secret now before dismissing.</span>
       </div>
       <code>{show ? token : `${token.slice(0, 12)}••••••••••••`}</code>
-      <button className="button button-light" onClick={() => setShow(!show)}>
-        {show ? 'Hide' : 'Reveal'}
-      </button>
-      <button
-        className="button button-accent"
-        onClick={() => {
-          void copyText(token, 'API key copied.')
-          clear()
-        }}
-      >
-        <Copy size={14} /> Copy key
-      </button>
+      <div className="one-time-key-actions">
+        <button className="button button-light" type="button" onClick={() => setShow(!show)}>
+          {show ? 'Hide' : 'Reveal'}
+        </button>
+        <button
+          className="button button-accent"
+          type="button"
+          onClick={() => {
+            void copyText(token, 'API key copied. Dismiss when saved securely.')
+          }}
+        >
+          <Copy size={14} /> Copy key
+        </button>
+        <button
+          className="icon-button"
+          type="button"
+          aria-label="Dismiss secret key"
+          title="Dismiss secret key"
+          onClick={clear}
+        >
+          <X size={16} />
+        </button>
+      </div>
     </div>
   )
 }
@@ -2547,7 +2606,11 @@ function ApiAccessPage({
   clearOneTimeKey,
   autoConvertFormat,
   customDomain,
+  effectiveCdnBaseUrl,
+  cdnSource,
+  hasEdgeTelemetrySecret,
   cdnCacheMode,
+  openDeliverySettings,
 }: {
   organization: Organization | null
   apiKeys: ApiKey[]
@@ -2563,7 +2626,11 @@ function ApiAccessPage({
   clearOneTimeKey: () => void
   autoConvertFormat: string
   customDomain: string | null
+  effectiveCdnBaseUrl: string | null
+  cdnSource: 'workspace_custom_domain' | 'server_env' | 'origin_fallback'
+  hasEdgeTelemetrySecret: boolean
   cdnCacheMode: 'cloudflare_custom_domain' | 'r2_dev_unoptimized' | 'origin_direct'
+  openDeliverySettings: () => void
 }) {
   const [pkgManager, setPkgManager] = useState<'npm' | 'pnpm' | 'yarn' | 'bun' | 'pip'>('npm')
   const [codeTab, setCodeTab] = useState<'node' | 'nextjs' | 'python' | 'curl'>('node')
@@ -2576,16 +2643,18 @@ function ApiAccessPage({
   const effectiveFormat = (autoConvertFormat || 'webp').toLowerCase()
 
   const installCommand = {
-    npm: 'npm install denivapx',
-    pnpm: 'pnpm add denivapx',
-    yarn: 'yarn add denivapx',
-    bun: 'bun add denivapx',
-    pip: 'pip install denivapx',
+    npm: 'npm install denivapx@0.2.0',
+    pnpm: 'pnpm add denivapx@0.2.0',
+    yarn: 'yarn add denivapx@0.2.0',
+    bun: 'bun add denivapx@0.2.0',
+    pip: 'pip install denivapx==0.2.0',
   }[pkgManager]
 
+  const resolvedCdnEnv = effectiveCdnBaseUrl || customDomain || 'https://cdn.example.com'
   const envSnippet = [
-    `# Denivapx workspace: ${organization?.name ?? 'Default'}`,
+    `# Denivapx workspace: ${organization?.name ?? 'Default'} (${organization?.id ?? 'org_id'})`,
     `DENIVAPX_BASE_URL=${resolvedApiBase}`,
+    `DENIVAPX_CDN_BASE_URL=${resolvedCdnEnv}`,
     `DENIVAPX_TOKEN=${tokenPlaceholder}`,
   ].join('\n')
 
@@ -2897,12 +2966,12 @@ curl -X POST "${resolvedApiBase}/v1/images/bulk/delete" \\
           <div className="clarity-tile">
             <span className="clarity-label">npm SDK Package</span>
             <div className="clarity-value-row">
-              <code>npm install denivapx</code>
+              <code>npm install denivapx@0.2.0</code>
               <button
                 type="button"
                 className="code-copy"
                 aria-label="Copy npm install command"
-                onClick={() => void copyText('npm install denivapx', 'npm install command copied.')}
+                onClick={() => void copyText('npm install denivapx@0.2.0', 'npm install command copied.')}
               >
                 <Copy size={13} />
               </button>
@@ -2927,21 +2996,44 @@ curl -X POST "${resolvedApiBase}/v1/images/bulk/delete" \\
           </div>
 
           <div className="clarity-tile">
-            <span className="clarity-label">Delivery & Save Format</span>
+            <span className="clarity-label">CDN Base URL (DENIVAPX_CDN_BASE_URL)</span>
+            <div className="clarity-value-row">
+              <code className={effectiveCdnBaseUrl ? '' : 'is-warn'}>
+                {effectiveCdnBaseUrl
+                  ? `${effectiveCdnBaseUrl} (${cdnSource === 'workspace_custom_domain' ? 'workspace' : 'server env'})`
+                  : 'Not configured (origin fallback)'}
+              </code>
+              <button
+                type="button"
+                className="code-copy"
+                aria-label="Open CDN settings"
+                title="Open CDN settings"
+                onClick={openDeliverySettings}
+              >
+                <Settings2 size={13} />
+              </button>
+              <button
+                type="button"
+                className="code-copy"
+                aria-label="Copy CDN base URL"
+                onClick={() =>
+                  void copyText(
+                    resolvedCdnEnv,
+                    effectiveCdnBaseUrl ? 'CDN base URL copied.' : 'Example CDN URL copied.',
+                  )
+                }
+              >
+                <Copy size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="clarity-tile">
+            <span className="clarity-label">Delivery, Format & Telemetry</span>
             <div className="clarity-value-row">
               <code>
-                .{effectiveFormat} · {customDomain ? customDomain.replace(/^https?:\/\//, '') : cdnCacheMode === 'cloudflare_custom_domain' ? 'Cloudflare CDN' : 'Origin Direct'}
+                .{effectiveFormat} · {cdnCacheMode === 'cloudflare_custom_domain' ? 'CDN Active' : cdnCacheMode === 'r2_dev_unoptimized' ? 'Unoptimized r2.dev' : 'Origin Direct'} · {hasEdgeTelemetrySecret ? 'Edge Secret Set' : 'Bearer Telemetry'}
               </code>
-              {customDomain && (
-                <button
-                  type="button"
-                  className="code-copy"
-                  aria-label="Copy delivery domain"
-                  onClick={() => void copyText(customDomain, 'Delivery URL copied.')}
-                >
-                  <Copy size={13} />
-                </button>
-              )}
             </div>
           </div>
         </div>
@@ -3274,6 +3366,14 @@ function SettingsPage(props: {
   setUrlTtlSeconds: (v: number) => void
   cacheControlTtlSeconds: number
   setCacheControlTtlSeconds: (v: number) => void
+  cacheMode: 'immutable' | 'revalidate'
+  setCacheMode: (v: 'immutable' | 'revalidate') => void
+  effectiveCacheControl?: string
+  effectiveCdnBaseUrl: string | null
+  cdnEnvConfigured: boolean
+  cdnSource: 'workspace_custom_domain' | 'server_env' | 'origin_fallback'
+  hasEdgeTelemetrySecret: boolean
+  copyText: (value: string, message: string) => void
   storageDriver: DvxStorageDriver
   setStorageDriver: (v: DvxStorageDriver) => void
   objectStoreEndpoint: string
@@ -3529,101 +3629,293 @@ function SettingsPage(props: {
         </div>
       )}
 
-      {props.activeTab === 'delivery' && (
-        <div className="settings-grid">
-          <section className="panel settings-panel">
-            <PanelHeading icon={Globe} eyebrow="Edge delivery" title="Custom domain & Cache-Control" />
-            <div className="form-stack">
-              <label className="field">
-                <span>Custom delivery base URL (Cloudflare CDN domain)</span>
-                <input
-                  type="url"
-                  placeholder="https://cdn.example.com"
-                  value={props.customDomain}
-                  onChange={(e) => props.setCustomDomain(e.target.value)}
-                />
-                <small>Attach a Cloudflare custom domain to your R2 bucket for edge caching without repeated R2 GETs.</small>
-              </label>
-              {isR2DevDomain && (
-                <div className="cdn-mode-banner" role="alert">
-                  <AlertTriangle size={14} />
-                  <span>
-                    <b>r2.dev development URL detected.</b> Public <code>r2.dev</code> URLs are rate-limited and do not
-                    provide production Cloudflare CDN edge caching. Connect a custom domain (e.g.{' '}
-                    <code>https://cdn.yourdomain.com</code>) for full edge cache offloading.
-                  </span>
-                </div>
-              )}
-              {hasProductionCdnDomain && (
-                <div className="cdn-mode-banner optimal">
-                  <CheckCircle2 size={14} />
-                  <span>
-                    <b>Cloudflare Custom Domain CDN active ({customDomainHost}).</b> Versioned public URLs emit{' '}
-                    <code>Cache-Control: public, max-age={props.cacheControlTtlSeconds}, immutable</code> and{' '}
-                    <code>Cloudflare-CDN-Cache-Control</code> headers.
-                  </span>
-                </div>
-              )}
-              <label className="field">
-                <span>Default Cache-Control / Edge TTL (immutable public URLs)</span>
-                <select
-                  value={props.cacheControlTtlSeconds}
-                  onChange={(e) => props.setCacheControlTtlSeconds(Number(e.target.value))}
-                >
-                  <option value={31536000}>1 year immutable (31536000s — recommended)</option>
-                  <option value={604800}>7 days (604800s)</option>
-                  <option value={86400}>24 hours (86400s)</option>
-                  <option value={3600}>1 hour (3600s)</option>
-                </select>
-                <small>
-                  Versioned public URLs (<code>?v=hash</code>) cache as immutable for 1 year. Private signed URLs always
-                  emit <code>private</code> + <code>CDN-Cache-Control: no-store</code>.
-                </small>
-              </label>
-            </div>
-          </section>
+      {props.activeTab === 'delivery' && (() => {
+        const isCdnActive = Boolean(props.effectiveCdnBaseUrl)
+        const computedCacheControl =
+          props.effectiveCacheControl ||
+          (props.requireSignedUrls
+            ? `private, max-age=${Math.min(props.cacheControlTtlSeconds, props.urlTtlSeconds)}`
+            : props.cacheMode === 'immutable'
+              ? `public, max-age=${props.cacheControlTtlSeconds}, immutable`
+              : `public, max-age=3600, s-maxage=${Math.max(props.cacheControlTtlSeconds, 86400)}`)
+        const keyPattern = `${props.organization.id}/<image_id>-<hash8>.webp`
+        const resolvedBase = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'https://api.denivapx.com')
+        const telemetryEndpoint = `${resolvedBase}/v1/telemetry/edge`
+        const originPullPath = `${resolvedBase}/v1/cdn/{object_key}`
+        const cdnHostname = props.effectiveCdnBaseUrl ? props.effectiveCdnBaseUrl.replace(/^https?:\/\//, '') : 'cdn.example.com'
+        const edgeRuleSpec = `Hostname:          ${cdnHostname}
+Path match:        /${props.organization.id}/*
+Origin pull URL:   ${originPullPath}
+Cache eligibility: Eligible for cache
+Edge TTL:          Respect origin (${computedCacheControl})
+Browser TTL:       Respect origin
+Telemetry POST:    ${telemetryEndpoint}`
 
-          <section className="panel settings-panel">
-            <PanelHeading icon={ShieldCheck} eyebrow="Access security" title="Signed URLs & origin protection" />
-            <div className="form-stack">
-              <ToggleRow
-                title="Require signed URLs (private assets)"
-                description="Require valid HMAC exp/sig tokens or workspace bearer auth on /v1/images/:id/file."
-                checked={props.requireSignedUrls}
-                onChange={props.setRequireSignedUrls}
-              />
-              <label className="field">
-                <span>Signed URL expiration TTL</span>
-                <select
-                  value={props.urlTtlSeconds}
-                  onChange={(e) => props.setUrlTtlSeconds(Number(e.target.value))}
-                  disabled={!props.requireSignedUrls}
+        return (
+          <>
+            <div className={`cdn-status-banner ${isCdnActive ? 'active' : 'fallback'}`}>
+              <div className="cdn-status-main">
+                {isCdnActive ? (
+                  <CheckCircle2 size={18} className="cdn-status-icon" />
+                ) : (
+                  <AlertTriangle size={18} className="cdn-status-icon" />
+                )}
+                <div className="cdn-status-copy">
+                  <div className="cdn-status-title">
+                    <span className="cdn-status-pill">{isCdnActive ? 'CDN ACTIVE' : 'ORIGIN FALLBACK'}</span>
+                    <strong>
+                      {isCdnActive
+                        ? props.cdnSource === 'workspace_custom_domain'
+                          ? 'Serving via workspace custom CDN domain'
+                          : 'Serving via server DVX_CDN_BASE_URL'
+                        : 'No live CDN domain is configured yet'}
+                    </strong>
+                  </div>
+                  <p>
+                    {isCdnActive
+                      ? `Delivered image URLs point to ${props.effectiveCdnBaseUrl}/<object_key> with Cache-Control headers applied.`
+                      : 'Images currently serve from the origin route (/v1/images/:id/file). Add a Custom CDN domain URL below or set DVX_CDN_BASE_URL on the server to activate edge URLs.'}
+                  </p>
+                </div>
+              </div>
+              {isCdnActive && props.effectiveCdnBaseUrl && (
+                <button
+                  type="button"
+                  className="copy-field-btn"
+                  style={{ height: 34 }}
+                  onClick={() => void props.copyText(props.effectiveCdnBaseUrl!, 'Active CDN URL copied.')}
                 >
-                  <option value={300}>5 minutes (300s)</option>
-                  <option value={3600}>1 hour (3600s)</option>
-                  <option value={86400}>24 hours (86400s)</option>
-                  <option value={604800}>7 days (604800s)</option>
-                </select>
-              </label>
-              <ToggleRow
-                title="Enforce CORS & hotlink allowlist"
-                description="Reject disallowed Origin or Referer requests with DVX_ORIGIN_FORBIDDEN (403)."
-                checked={props.enforceOriginAllowlist}
-                onChange={props.setEnforceOriginAllowlist}
-              />
-              <label className="field">
-                <span>Allowed origins (one HTTPS/HTTP origin per line)</span>
-                <textarea
-                  rows={3}
-                  placeholder={'https://app.example.com\nhttps://www.example.com'}
-                  value={props.allowedOriginsText}
-                  onChange={(e) => props.setAllowedOriginsText(e.target.value)}
-                />
-              </label>
+                  <Copy size={12} /> Copy CDN URL
+                </button>
+              )}
             </div>
-          </section>
-        </div>
-      )}
+
+            <div className="cdn-status-meta">
+              <div className="cdn-meta-tile">
+                <span>Server DVX_CDN_BASE_URL</span>
+                <strong className={props.cdnEnvConfigured ? 'is-ok' : 'is-warn'}>
+                  {props.cdnEnvConfigured ? 'Configured' : 'Not set in env'}
+                </strong>
+              </div>
+              <div className="cdn-meta-tile">
+                <span>Server DVX_EDGE_TELEMETRY_SECRET</span>
+                <strong className={props.hasEdgeTelemetrySecret ? 'is-ok' : 'is-warn'}>
+                  {props.hasEdgeTelemetrySecret ? 'Configured (X-DVX-Edge-Secret)' : 'Not set (uses Bearer key)'}
+                </strong>
+              </div>
+              <div className="cdn-meta-tile">
+                <span>Effective delivery mode</span>
+                <strong className={isCdnActive ? 'is-ok' : 'is-warn'}>
+                  {props.cdnSource === 'workspace_custom_domain'
+                    ? 'Workspace domain'
+                    : props.cdnSource === 'server_env'
+                      ? 'Server env CDN'
+                      : 'Origin fallback'}
+                </strong>
+              </div>
+            </div>
+
+            <div className="settings-grid">
+              <section className="panel settings-panel">
+                <PanelHeading icon={Globe} eyebrow="Edge delivery" title="Custom domain & Cache-Control" />
+                <div className="form-stack">
+                  <label className="field">
+                    <span>Custom CDN domain URL</span>
+                    <input
+                      type="url"
+                      placeholder="https://cdn.example.com"
+                      value={props.customDomain}
+                      onChange={(e) => props.setCustomDomain(e.target.value)}
+                    />
+                    <small>Attach an HTTPS edge domain to serve immutable object keys directly from cache.</small>
+                  </label>
+                  {isR2DevDomain && (
+                    <div className="cdn-mode-banner" role="alert">
+                      <AlertTriangle size={14} />
+                      <span>
+                        <b>r2.dev development URL detected.</b> Public <code>r2.dev</code> URLs are rate-limited and do not
+                        provide production CDN edge caching. Connect a custom domain (e.g.{' '}
+                        <code>https://cdn.yourdomain.com</code>) for full edge cache offloading.
+                      </span>
+                    </div>
+                  )}
+                  {hasProductionCdnDomain && (
+                    <div className="cdn-mode-banner optimal">
+                      <CheckCircle2 size={14} />
+                      <span>
+                        <b>Custom Domain CDN active ({customDomainHost}).</b> Versioned public URLs emit{' '}
+                        <code>{computedCacheControl}</code> headers.
+                      </span>
+                    </div>
+                  )}
+                  <label className="field">
+                    <span>Cache strategy</span>
+                    <select
+                      value={props.cacheMode}
+                      onChange={(e) => {
+                        const next = e.target.value as 'immutable' | 'revalidate'
+                        props.setCacheMode(next)
+                        if (next === 'immutable' && props.cacheControlTtlSeconds < 86400) {
+                          props.setCacheControlTtlSeconds(31536000)
+                        } else if (next === 'revalidate' && props.cacheControlTtlSeconds === 31536000) {
+                          props.setCacheControlTtlSeconds(86400)
+                        }
+                      }}
+                    >
+                      <option value="immutable">Immutable (unique hash keys, 1-year edge + browser cache)</option>
+                      <option value="revalidate">Revalidate (1h browser, configurable edge s-maxage)</option>
+                    </select>
+                    <small>
+                      Immutable mode rotates <code>object_key</code> on replace/re-optimize so stale assets never serve.
+                    </small>
+                  </label>
+                  <label className="field">
+                    <span>Default Cache-Control / Edge TTL</span>
+                    <select
+                      value={props.cacheControlTtlSeconds}
+                      onChange={(e) => props.setCacheControlTtlSeconds(Number(e.target.value))}
+                    >
+                      <option value={31536000}>1 year immutable (31536000s — recommended)</option>
+                      <option value={2592000}>30 days (2592000s)</option>
+                      <option value={604800}>7 days (604800s)</option>
+                      <option value={86400}>24 hours (86400s)</option>
+                      <option value={3600}>1 hour (3600s)</option>
+                    </select>
+                    <small>
+                      Active header: <code>{computedCacheControl}</code>. Private signed URLs always emit{' '}
+                      <code>private</code> + <code>CDN-Cache-Control: no-store</code>.
+                    </small>
+                  </label>
+                </div>
+              </section>
+
+              <section className="panel settings-panel">
+                <PanelHeading icon={ShieldCheck} eyebrow="Access security" title="Signed URLs & origin protection" />
+                <div className="form-stack">
+                  <ToggleRow
+                    title="Require signed URLs (private assets)"
+                    description="Require valid HMAC exp/sig tokens or workspace bearer auth on /v1/images/:id/file and /v1/cdn/:key."
+                    checked={props.requireSignedUrls}
+                    onChange={props.setRequireSignedUrls}
+                  />
+                  <label className="field">
+                    <span>Signed URL expiration TTL</span>
+                    <select
+                      value={props.urlTtlSeconds}
+                      onChange={(e) => props.setUrlTtlSeconds(Number(e.target.value))}
+                      disabled={!props.requireSignedUrls}
+                    >
+                      <option value={300}>5 minutes (300s)</option>
+                      <option value={3600}>1 hour (3600s)</option>
+                      <option value={86400}>24 hours (86400s)</option>
+                      <option value={604800}>7 days (604800s)</option>
+                    </select>
+                  </label>
+                  <ToggleRow
+                    title="Enforce CORS & hotlink allowlist"
+                    description="Reject disallowed Origin or Referer requests with DVX_ORIGIN_FORBIDDEN (403)."
+                    checked={props.enforceOriginAllowlist}
+                    onChange={props.setEnforceOriginAllowlist}
+                  />
+                  <label className="field">
+                    <span>Allowed origins (one HTTPS/HTTP origin per line)</span>
+                    <textarea
+                      rows={3}
+                      placeholder={'https://app.example.com\nhttps://www.example.com'}
+                      value={props.allowedOriginsText}
+                      onChange={(e) => props.setAllowedOriginsText(e.target.value)}
+                    />
+                  </label>
+                </div>
+              </section>
+
+              <section className="panel settings-panel settings-wide">
+                <PanelHeading icon={Code2} eyebrow="Edge cache setup" title="Cache rule & telemetry integration" />
+                <div className="form-stack">
+                  <div className="field-grid-2">
+                    <label className="field">
+                      <span>Immutable object key pattern</span>
+                      <div className="copy-field-row">
+                        <input readOnly value={keyPattern} />
+                        <button
+                          type="button"
+                          className="copy-field-btn"
+                          onClick={() => void props.copyText(keyPattern, 'Object key pattern copied.')}
+                        >
+                          <Copy size={12} /> Copy
+                        </button>
+                      </div>
+                      <small>Variants append _thumb or _medium before the file extension.</small>
+                    </label>
+                    <label className="field">
+                      <span>Edge telemetry endpoint</span>
+                      <div className="copy-field-row">
+                        <input readOnly value={telemetryEndpoint} />
+                        <button
+                          type="button"
+                          className="copy-field-btn"
+                          onClick={() => void props.copyText(telemetryEndpoint, 'Telemetry endpoint copied.')}
+                        >
+                          <Copy size={12} /> Copy
+                        </button>
+                      </div>
+                      <small>
+                        Send HIT/MISS batches with{' '}
+                        {props.hasEdgeTelemetrySecret ? 'X-DVX-Edge-Secret (configured)' : 'a workspace Bearer API key'}.
+                      </small>
+                    </label>
+                  </div>
+                  <div className="field-grid-2">
+                    <label className="field">
+                      <span>CDN origin pull path</span>
+                      <div className="copy-field-row">
+                        <input readOnly value={originPullPath} />
+                        <button
+                          type="button"
+                          className="copy-field-btn"
+                          onClick={() => void props.copyText(originPullPath, 'Origin pull path copied.')}
+                        >
+                          <Copy size={12} /> Copy
+                        </button>
+                      </div>
+                      <small>Point your edge cache rule at this origin path with Respect origin TTL.</small>
+                    </label>
+                    <label className="field">
+                      <span>Emitted Cache-Control header</span>
+                      <div className="copy-field-row">
+                        <input readOnly value={computedCacheControl} />
+                        <button
+                          type="button"
+                          className="copy-field-btn"
+                          onClick={() => void props.copyText(computedCacheControl, 'Cache-Control header copied.')}
+                        >
+                          <Copy size={12} /> Copy
+                        </button>
+                      </div>
+                      <small>Edge cache HITs are billed $0.00 and do not increment Class B origin read_ops.</small>
+                    </label>
+                  </div>
+                  <div className="edge-rule-box">
+                    <div className="code-topline">
+                      <span>Edge Cache Rule Specification</span>
+                      <button
+                        type="button"
+                        className="code-copy"
+                        onClick={() => void props.copyText(edgeRuleSpec, 'Edge cache rule spec copied.')}
+                      >
+                        <Copy size={13} />
+                      </button>
+                    </div>
+                    <pre>
+                      <code>{edgeRuleSpec}</code>
+                    </pre>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </>
+        )
+      })()}
 
       {props.activeTab === 'storage' && (
         <div className="settings-grid">
@@ -4385,7 +4677,7 @@ function OrganizationModal({
           <button className="button button-light" type="button" onClick={close}>
             Cancel
           </button>
-          <button className="button button-dark" type="submit" disabled={saving}>
+          <button className="button button-dark" type="submit" disabled={saving || !name.trim()}>
             {saving ? 'Creating…' : 'Create organization'}
           </button>
         </div>

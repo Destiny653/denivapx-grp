@@ -1,10 +1,13 @@
 import { NextResponse, type NextRequest } from 'next/server'
 
 import {
+  buildCdnDeliveryUrl,
+  buildObjectKey,
   getAuthenticatedUser,
   getRequestOrigin,
   getStore,
   requireApiKey,
+  resolveImageObjectKey,
   signDeliveryParams,
 } from '@/lib/server-store'
 
@@ -48,17 +51,34 @@ export async function POST(
     // Optional body
   }
 
-  const origin = org.custom_domain ? org.custom_domain.replace(/\/+$/, '') : getRequestOrigin(request)
-  const url = new URL(`${origin}/v1/images/${image.id}/file`)
-  if (variant) url.searchParams.set('variant', variant)
   const version = image.version || image.etag.replace(/"/g, '').slice(0, 12)
-  if (version) url.searchParams.set('v', version)
   const { exp, sig } = signDeliveryParams(image.id, variant, ttl)
-  url.searchParams.set('exp', String(exp))
-  url.searchParams.set('sig', sig)
+  const requestOrigin = getRequestOrigin(request)
+  const originUrl = new URL(`${requestOrigin}/v1/images/${image.id}/file`)
+  if (variant) originUrl.searchParams.set('variant', variant)
+  if (version) originUrl.searchParams.set('v', version)
+  originUrl.searchParams.set('exp', String(exp))
+  originUrl.searchParams.set('sig', sig)
+
+  const matchedVariant = variant ? image.variants.find((v) => v.name === variant) ?? null : null
+  const objectKey =
+    matchedVariant || !variant
+      ? resolveImageObjectKey(image, matchedVariant)
+      : buildObjectKey(org.id, image.id, version, image.filename, image.content_type, variant)
+  const rawCdn = buildCdnDeliveryUrl(org, objectKey, image.id, variant)
+  let cdnUrl: string | null = null
+  if (rawCdn) {
+    const parsed = new URL(rawCdn)
+    parsed.searchParams.set('exp', String(exp))
+    parsed.searchParams.set('sig', sig)
+    cdnUrl = parsed.toString()
+  }
 
   return NextResponse.json({
-    url: url.toString(),
+    url: cdnUrl ?? originUrl.toString(),
+    cdn_url: cdnUrl,
+    origin_url: originUrl.toString(),
+    object_key: objectKey,
     expires_at: new Date(exp * 1000).toISOString(),
   })
 }
